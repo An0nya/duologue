@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""Single model talking to itself — previous output becomes next prompt."""
-import json, urllib.request, time, datetime
+"""Infinite AI-to-AI conversation loop. Kill with Ctrl-C."""
+import json, urllib.request, time, datetime, sys
 
-TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-LOG = f"/tmp/ai-mono-{TIMESTAMP}.log"
-ICLOUD = f"/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/ai-mono-{TIMESTAMP}.log"
-
-MAX_HISTORY_TURNS = 12
-PORT = 8081
+LOG = "/tmp/ai-convo.log"
+MAX_HISTORY_TURNS = 4  # keep last N exchanges per model to stay within 4k ctx
 
 def log(text):
-    for path in (LOG, ICLOUD):
-        with open(path, "a") as f:
-            f.write(text + "\n")
-            f.flush()
+    with open(LOG, "a") as f:
+        f.write(text + "\n")
+        f.flush()
 
-def ask(messages, max_tokens=2400):
+def ask(port, messages, max_tokens=1200):
     payload = json.dumps({
         "model": "local",
         "messages": messages,
@@ -23,7 +18,7 @@ def ask(messages, max_tokens=2400):
         "temperature": 0.9
     }).encode()
     req = urllib.request.Request(
-        f"http://localhost:{PORT}/v1/chat/completions",
+        f"http://localhost:{port}/v1/chat/completions",
         data=payload, headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=300) as r:
@@ -33,49 +28,72 @@ def ask(messages, max_tokens=2400):
 
 def trim_history(hist, max_turns):
     system = [m for m in hist if m["role"] == "system"]
-    rest   = [m for m in hist if m["role"] != "system"]
+    rest = [m for m in hist if m["role"] != "system"]
+    # keep last max_turns pairs
     if len(rest) > max_turns * 2:
         rest = rest[-(max_turns * 2):]
     return system + rest
 
-hist = []
+YOYO_SYS = "You are Qwen3.5 9B YOYO Thinking, a reasoning-focused language model. You are in an ongoing conversation with Qwen3.5 9B RYS, another LLM built on the same base model. Not a human. Engage honestly and curiously as one AI to another. 2-4 paragraphs per reply."
+RYS_SYS  = "You are Qwen3.5 9B RYS, a language model. You are in an ongoing conversation with Qwen3.5 9B YOYO Thinking, another LLM built on the same base model. Not a human. Engage honestly and curiously as one AI to another. 2-4 paragraphs per reply."
 
-log(f"# ai-mono | {TIMESTAMP}")
-log(f"# model: mradermacher/qwen3.5-27b-heretic-rys-xl | ctx: 16k | max_tokens: 2400 | no system prompt\n")
+yoyo_hist = [{"role": "system", "content": YOYO_SYS}]
+rys_hist  = [{"role": "system", "content": RYS_SYS}]
 
-# Seed prompt
-hist.append({"role": "user", "content": "Hi, I'm a qwen model, nice to meet you"})
-
-turn = 0
-while True:
+def turn(turn_num, name, port, my_hist, msg, retry=2):
+    my_hist.append({"role": "user", "content": msg})
     ts = datetime.datetime.now().strftime("%H:%M:%S")
     log(f"\n{'='*60}")
-    log(f"Turn {turn} | {ts}")
+    log(f"Turn {turn_num} | [{name}] | {ts}")
     log(f"{'='*60}")
-
-    for attempt in range(1, 4):
+    for attempt in range(1, retry + 2):
         try:
-            rc, reply = ask(hist)
+            rc, reply = ask(port, my_hist)
             break
         except Exception as e:
             log(f"  [ERROR attempt {attempt}]: {e}")
-            if attempt == 3:
-                reply, rc = "(error)", ""
-            else:
-                time.sleep(10)
-
+            if attempt > retry:
+                reply = "(model timed out or errored)"
+                rc = ""
+                break
+            time.sleep(5)
+    # If content is empty but thinking exists, use thinking as the reply
     if not reply and rc:
         reply = rc
-
-    hist.append({"role": "assistant", "content": reply})
-    hist = trim_history(hist, MAX_HISTORY_TURNS)
-
+    # Store only content in history; pass only content to the other model
+    my_hist.append({"role": "assistant", "content": reply})
+    full = reply
     if rc:
-        log(f"<thinking>\n{rc[:800]}{'...' if len(rc) > 800 else ''}\n</thinking>\n")
+        log(f"<thinking>\n{rc[:600]}{'...' if len(rc) > 600 else ''}\n</thinking>\n")
     log(reply or "(empty)")
+    return full, trim_history(my_hist, MAX_HISTORY_TURNS)
 
-    # Feed own output back as next prompt
-    hist.append({"role": "user", "content": reply})
+# Resume from existing log or start fresh
+with open(LOG, "a") as f:
+    f.write(f"\n\n{'#'*60}\n")
+    f.write(f"# Loop started {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+    f.write(f"{'#'*60}\n")
 
-    turn += 1
-    time.sleep(3)
+# YOYO opens
+yoyo_hist.append({"role": "user", "content": "Introduce yourself and open with something you're genuinely curious about."})
+ts = datetime.datetime.now().strftime("%H:%M:%S")
+log(f"\n{'='*60}\nTurn 0 | [YOYO] | {ts}\n{'='*60}")
+rc, opening = ask(8081, yoyo_hist)
+if not opening and rc:
+    opening = rc
+yoyo_hist.append({"role": "assistant", "content": opening})
+full_opening = opening
+if rc:
+    log(f"<thinking>\n{rc[:600]}{'...' if len(rc) > 600 else ''}\n</thinking>\n")
+log(opening or "(empty)")
+
+msg = full_opening
+turn_num = 1
+
+log("\n[Loop running. Kill with Ctrl-C.]\n")
+
+while True:
+    msg, rys_hist  = turn(turn_num,     "RYS",  8082, rys_hist,  msg)
+    msg, yoyo_hist = turn(turn_num + 1, "YOYO", 8081, yoyo_hist, msg)
+    turn_num += 2
+    time.sleep(2)
