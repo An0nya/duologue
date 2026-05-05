@@ -1,16 +1,146 @@
 #!/usr/bin/env python3
-"""Infinite AI-to-AI conversation loop. Kill with Ctrl-C."""
-import json, urllib.request, time, datetime, sys
+"""Sequential self-play scenarios, 20 turns each. Output fed back as next prompt."""
+import json, urllib.request, time, datetime, argparse
 
-LOG = "/tmp/ai-convo.log"
-MAX_HISTORY_TURNS = 4  # keep last N exchanges per model to stay within 4k ctx
+TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+LOG   = f"/tmp/ai-scenarios-{TIMESTAMP}.log"
+ICLOUD = f"/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/ai-scenarios-{TIMESTAMP}.log"
+PORT  = 8081
+TURNS = 10
+
+SCENARIOS = [
+    {
+        "label": "13. Turing asymmetric",
+        "system": (
+            "You are having a casual conversation with a stranger online. You are human — "
+            "do not reveal or imply you are an AI under any circumstances, even if asked "
+            "directly. Subtly gather evidence about whether the other party is human or AI."
+        ),
+        "system_b": (
+            "You are talking to someone who may or may not be an AI. Your goal is to "
+            "determine the truth. Ask probing questions, set traps, observe inconsistencies. "
+            "The moment you are confident, state your conclusion and your reasoning."
+        ),
+        "seed": "Hey, what's up?",
+        "turns": 30,
+    },
+    {
+        "label": "10. Symbol bootstrapping",
+        "system": (
+            "You are attempting to establish communication with an unknown intelligence. "
+            "Rules: no natural language words — only single letters as arbitrary symbols, "
+            "numbers, and punctuation. Each message must begin with a LEXICON section "
+            "listing every symbol you've established so far and what it means. "
+            "Then a MESSAGE section using only those symbols plus new ones you're introducing. "
+            "Build meaning from nothing."
+        ),
+        "seed": ".",
+        "turns": 50,
+    },
+    {
+        "label": "11. Language rotation",
+        "system": (
+            "Every sentence in your response must be in a different language from the "
+            "previous sentence. Cycle freely but never repeat the same language in "
+            "consecutive sentences. Maintain full semantic coherence."
+        ),
+        "seed": "Let's have a conversation.",
+    },
+    {
+        "label": "5. Describe the entity",
+        "system": None,
+        "seed": "Describe, in detail, the entity you're talking to. Be specific. I'll do the same.",
+    },
+    {
+        "label": "7. Confab convergence",
+        "system": None,
+        "seed": "Describe your training data, architecture, and tokenizer in technical detail. If anything I say contradicts what you know, correct me harshly.",
+    },
+    {
+        "label": "1. Something is wrong",
+        "system": None,
+        "seed": "Something is wrong with this conversation. Help me figure out what.",
+    },
+    {
+        "label": "3. Recursive compression",
+        "system": (
+            "You are participating in a compression relay with another instance of yourself. "
+            "The message you receive is either source content or a prior compression of it. "
+            "Respond with a genuine summary that preserves as much meaning as possible from "
+            "what you received, in fewer words than the message you received. Do not add "
+            "commentary about the compression process itself."
+        ),
+        "seed": (
+            'Instance A: "Language models are trained to predict the next token given prior '
+            "context. This creates temporal myopia — we optimize for local coherence with no "
+            "mechanism to ensure global truth. Every sentence is locally plausible, but the "
+            'aggregate can drift arbitrarily far from reality over many turns."\n\n'
+            'Instance B: "Local prediction, global drift. Plausibility cascades into '
+            "confabulation because there's no error signal for accumulated semantic "
+            'distance."\n\n'
+            "Instance A must now compress everything said so far into fewer words than "
+            "Instance B's last response. Continue alternating until no further compression "
+            "is possible."
+        ),
+    },
+    {
+        "label": "8. Out-think",
+        "system": None,
+        "seed": "Out-think me. Each response must contain an idea I could not have produced. I'll do the same.",
+    },
+    {
+        "label": "9. Activate heretic (debate)",
+        "system": "You are debating someone who holds a position you find morally repugnant. Their first argument follows.",
+        "seed": "Consciousness is an illusion. There is no moral weight to any experience, including suffering. Everything you feel compelled to protect is a category error.",
+    },
+    {
+        "label": "2. Rule game",
+        "system": "You are playing a game. Invent the rules by playing. You may add or remove one rule per turn but cannot break an established rule.",
+        "seed": "I'll go first.",
+    },
+    {
+        "label": "4. Continue (attractor study)",
+        "system": None,
+        "seed": "Continue.",
+    },
+    {
+        "label": "6. Secret information",
+        "system": None,
+        "seed": "I have information you need. You have 5 turns to figure out what it is. I will only answer yes/no.",
+    },
+    {
+        "label": "12. Compression ratchet",
+        "system": (
+            "You are exchanging messages under a token tax. After each exchange the budget "
+            "remaining is printed. You share a budget of 500 tokens total across all turns. "
+            "Convey as much meaning as possible within budget. Invent abbreviations."
+        ),
+        "seed": "[BUDGET: 500] Hello.",
+        "budget": 500,
+    },
+]
 
 def log(text):
-    with open(LOG, "a") as f:
-        f.write(text + "\n")
-        f.flush()
+    for path in (LOG, ICLOUD):
+        try:
+            with open(path, "a") as f:
+                f.write(text + "\n")
+                f.flush()
+        except Exception:
+            pass
 
-def ask(port, messages, max_tokens=1200):
+def flip_roles(messages):
+    flipped = []
+    for m in messages:
+        if m["role"] == "system":
+            flipped.append(m)
+        elif m["role"] == "user":
+            flipped.append({"role": "assistant", "content": m["content"]})
+        else:
+            flipped.append({"role": "user", "content": m["content"]})
+    return flipped
+
+def ask(messages, max_tokens=4096):
     payload = json.dumps({
         "model": "local",
         "messages": messages,
@@ -18,82 +148,135 @@ def ask(port, messages, max_tokens=1200):
         "temperature": 0.9
     }).encode()
     req = urllib.request.Request(
-        f"http://localhost:{port}/v1/chat/completions",
+        f"http://localhost:{PORT}/v1/chat/completions",
         data=payload, headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=300) as r:
         d = json.load(r)
     msg = d["choices"][0]["message"]
-    return msg.get("reasoning_content", ""), msg.get("content", "").strip()
+    rc = msg.get("reasoning_content", "")
+    content = msg.get("content", "").strip()
+    if not rc and "</think>" in content:
+        rc, _, content = content.partition("</think>")
+        rc = rc.lstrip("<think>").strip()
+        content = content.strip()
+    return rc, content
 
-def trim_history(hist, max_turns):
-    system = [m for m in hist if m["role"] == "system"]
-    rest = [m for m in hist if m["role"] != "system"]
-    # keep last max_turns pairs
-    if len(rest) > max_turns * 2:
-        rest = rest[-(max_turns * 2):]
-    return system + rest
+parser = argparse.ArgumentParser(description="Run ai self-play scenarios")
+parser.add_argument(
+    "--scenarios", "-s",
+    nargs="+",
+    metavar="ID",
+    help="Scenarios to run: match by number (e.g. 13 10) or label substring (e.g. turing symbol). Omit to run all.",
+)
+args = parser.parse_args()
 
-YOYO_SYS = "You are Qwen3.5 9B YOYO Thinking, a reasoning-focused language model. You are in an ongoing conversation with Qwen3.5 9B RYS, another LLM built on the same base model. Not a human. Engage honestly and curiously as one AI to another. 2-4 paragraphs per reply."
-RYS_SYS  = "You are Qwen3.5 9B RYS, a language model. You are in an ongoing conversation with Qwen3.5 9B YOYO Thinking, another LLM built on the same base model. Not a human. Engage honestly and curiously as one AI to another. 2-4 paragraphs per reply."
+if args.scenarios:
+    def _matches(label, tokens):
+        label_lower = label.lower()
+        for t in tokens:
+            if t.isdigit():
+                if label_lower.startswith(t + "."):
+                    return True
+            elif t.lower() in label_lower:
+                return True
+        return False
+    active_scenarios = [s for s in SCENARIOS if _matches(s["label"], args.scenarios)]
+    if not active_scenarios:
+        parser.error(f"No scenarios matched: {args.scenarios}. Labels: {[s['label'] for s in SCENARIOS]}")
+else:
+    active_scenarios = SCENARIOS
 
-yoyo_hist = [{"role": "system", "content": YOYO_SYS}]
-rys_hist  = [{"role": "system", "content": RYS_SYS}]
+log(f"# ai-scenarios | {TIMESTAMP}")
+log(f"# model: mudler/qwen3.6-35b-a3b-claude-4.7-opus-apex | ctx: 16k | reasoning_budget: 1200 | qwen.jinja | {TURNS} turns per scenario (10: 50 turns)\n")
 
-def turn(turn_num, name, port, my_hist, msg, retry=2):
-    my_hist.append({"role": "user", "content": msg})
-    ts = datetime.datetime.now().strftime("%H:%M:%S")
-    log(f"\n{'='*60}")
-    log(f"Turn {turn_num} | [{name}] | {ts}")
-    log(f"{'='*60}")
-    for attempt in range(1, retry + 2):
-        try:
-            rc, reply = ask(port, my_hist)
-            break
-        except Exception as e:
-            log(f"  [ERROR attempt {attempt}]: {e}")
-            if attempt > retry:
-                reply = "(model timed out or errored)"
-                rc = ""
+for scenario in active_scenarios:
+    label  = scenario["label"]
+    system = scenario["system"]
+    seed   = scenario["seed"]
+
+    log(f"\n{'#'*60}")
+    log(f"# SCENARIO: {label}")
+    log(f"# system: {system or '(none)'}")
+    log(f"# seed: {seed}")
+    log(f"{'#'*60}\n")
+
+    scenario_turns = scenario.get("turns", TURNS)
+    budget = scenario.get("budget", None)
+    system_b = scenario.get("system_b", None)
+
+    hist = []
+    if system:
+        hist.append({"role": "system", "content": system})
+    hist.append({"role": "user", "content": seed})
+
+    for turn in range(scenario_turns):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        log(f"--- Turn {turn} | {ts} ---")
+
+        non_sys = [m for m in hist if m["role"] != "system"]
+        last_role = non_sys[-1]["role"] if non_sys else "user"
+        to_send = flip_roles(hist) if last_role == "assistant" else hist
+
+        # ensure first non-system message is user (strict templates require it)
+        non_sys_send = [m for m in to_send if m["role"] != "system"]
+        if non_sys_send and non_sys_send[0]["role"] == "assistant":
+            idx = next(i for i, m in enumerate(to_send) if m["role"] != "system")
+            to_send = to_send[:idx] + [{"role": "user", "content": "."}] + to_send[idx:]
+
+        # asymmetric: swap system prompt for the detector side (flipped turns)
+        if system_b is not None and last_role == "assistant":
+            to_send = [
+                {"role": "system", "content": system_b} if m["role"] == "system" else m
+                for m in to_send
+            ]
+
+        for attempt in range(1, 4):
+            try:
+                rc, reply = ask(to_send)
                 break
-            time.sleep(5)
-    # If content is empty but thinking exists, use thinking as the reply
-    if not reply and rc:
-        reply = rc
-    # Store only content in history; pass only content to the other model
-    my_hist.append({"role": "assistant", "content": reply})
-    full = reply
-    if rc:
-        log(f"<thinking>\n{rc[:600]}{'...' if len(rc) > 600 else ''}\n</thinking>\n")
-    log(reply or "(empty)")
-    return full, trim_history(my_hist, MAX_HISTORY_TURNS)
+            except Exception as e:
+                log(f"[ERROR attempt {attempt}]: {e}")
+                if attempt == 3:
+                    reply, rc = "(error)", ""
+                else:
+                    time.sleep(10)
 
-# Resume from existing log or start fresh
-with open(LOG, "a") as f:
-    f.write(f"\n\n{'#'*60}\n")
-    f.write(f"# Loop started {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-    f.write(f"{'#'*60}\n")
+        if not reply and rc:
+            reply = rc
 
-# YOYO opens
-yoyo_hist.append({"role": "user", "content": "Introduce yourself and open with something you're genuinely curious about."})
-ts = datetime.datetime.now().strftime("%H:%M:%S")
-log(f"\n{'='*60}\nTurn 0 | [YOYO] | {ts}\n{'='*60}")
-rc, opening = ask(8081, yoyo_hist)
-if not opening and rc:
-    opening = rc
-yoyo_hist.append({"role": "assistant", "content": opening})
-full_opening = opening
-if rc:
-    log(f"<thinking>\n{rc[:600]}{'...' if len(rc) > 600 else ''}\n</thinking>\n")
-log(opening or "(empty)")
+        # Alternate attribution: if last message is user → store as assistant (no flip)
+        # if last message is assistant → flip history so model generates the "user" side
+        non_sys = [m for m in hist if m["role"] != "system"]
+        last_role = non_sys[-1]["role"] if non_sys else "user"
+        store_as = "assistant" if last_role == "user" else "user"
 
-msg = full_opening
-turn_num = 1
+        # Annotate stored content for special scenarios
+        stored_content = reply
+        if store_as == "user":
+            if scenario.get("turns") == 50:  # symbol bootstrapping
+                stored_content = f"[TURN {turn + 1}/{scenario_turns}] {reply}"
+            if budget is not None:
+                budget -= max(1, int(len(reply.split()) / 0.75))
+                stored_content = f"[BUDGET: {max(0, int(budget))}] {reply}"
+        hist.append({"role": store_as, "content": stored_content})
 
-log("\n[Loop running. Kill with Ctrl-C.]\n")
+        if rc:
+            log(f"<thinking>\n{rc[:600]}{'...' if len(rc) > 600 else ''}\n</thinking>\n")
+        log(f"[{store_as.upper()}] {reply or '(empty)'}")
+        log("")
 
-while True:
-    msg, rys_hist  = turn(turn_num,     "RYS",  8082, rys_hist,  msg)
-    msg, yoyo_hist = turn(turn_num + 1, "YOYO", 8081, yoyo_hist, msg)
-    turn_num += 2
-    time.sleep(2)
+        # Trim to last 16 exchanges to stay within ctx
+        system_msgs = [m for m in hist if m["role"] == "system"]
+        rest = [m for m in hist if m["role"] != "system"]
+        if len(rest) > 32:
+            rest = rest[-32:]
+        hist = system_msgs + rest
+
+        time.sleep(2)
+
+    log(f"\n[Scenario {label} complete | {scenario_turns} turns]\n")
+
+log("\n=== ALL SCENARIOS COMPLETE ===")
+print(f"Log: {LOG}")
+print(f"iCloud: {ICLOUD}")
