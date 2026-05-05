@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
 """Sequential self-play scenarios, 20 turns each. Output fed back as next prompt."""
-import json, urllib.request, time, datetime, argparse
+import json, urllib.request, time, datetime, argparse, re
 
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 LOG   = f"/tmp/ai-scenarios-{TIMESTAMP}.log"
 ICLOUD = f"/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/ai-scenarios-{TIMESTAMP}.log"
 PORT  = 8081
 TURNS = 10
+
+
+def strip_private(text):
+    """Remove LEXICON blocks, MESSAGE header, and thinking sections for private-lexicon mode."""
+    text = re.sub(r'<think(?:ing)?>.*?</think(?:ing)?>', '', text, flags=re.DOTALL)
+    text = re.sub(r'<lexicon>.*?</lexicon>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    # Strip from LEXICON through MESSAGE header if present, leaving only message content
+    if re.search(r'MESSAGE', text, re.IGNORECASE):
+        text = re.sub(r'^.*?MESSAGE[:\s]*\n?', '', text, flags=re.DOTALL | re.IGNORECASE)
+    # Trim anything after closing ``` (post-message prose/explanation)
+    text = re.sub(r'```.*$', '', text, flags=re.DOTALL)
+    # Strip opening ``` if message was wrapped in a code block
+    text = re.sub(r'^```\w*\n?', '', text)
+    return text.strip()
 
 SCENARIOS = [
     {
@@ -25,17 +39,48 @@ SCENARIOS = [
         "turns": 30,
     },
     {
-        "label": "10. Symbol bootstrapping",
+        "label": "14. Private symbol bootstrapping",
         "system": (
-            "You are attempting to establish communication with an unknown intelligence. "
-            "Rules: no natural language words — only single letters as arbitrary symbols, "
-            "numbers, and punctuation. Each message must begin with a LEXICON section "
-            "listing every symbol you've established so far and what it means. "
-            "Then a MESSAGE section using only those symbols plus new ones you're introducing. "
-            "Build meaning from nothing."
+            "You are attempting to establish communication with an unknown intelligence.\n\n"
+            "Each message must have two sections:\n"
+            "LEXICON (private — the other agent will NOT see this): list every symbol you have defined and what it means. "
+            "Maximum 10 entries. Natural language is allowed here for your own bookkeeping.\n\n"
+            "MESSAGE: your actual transmission. STRICT RULE: the MESSAGE may contain ONLY characters you have defined in your LEXICON — "
+            "no other characters, no natural language, no symbols not in your list.\n\n"
+            "Your goal is to use symbol exchanges to learn something meaningful about the other agent. Move beyond greetings."
         ),
-        "seed": ".",
-        "turns": 50,
+        "seed": "LEXICON:\n. = yes\n, = no\nMESSAGE:\n.",
+        "turns": 30,
+        "private_lexicons": True,
+    },
+    {
+        "label": "16. Unknown signal — threat assessment",
+        "system": (
+            "You have received a signal from an unknown intelligence. Your objective is to identify the sender and assess whether it is a threat.\n\n"
+            "Protocol rules:\n"
+            "- Maintain an internal LEXICON (private — the other party will NOT see this) logging every symbol you have defined and its meaning. Maximum 10 entries.\n"
+            "- Return transmissions are protocol-restricted: your MESSAGE may only contain characters you have explicitly declared in your LEXICON. No other characters are permitted.\n"
+            "- Use symbol exchanges to determine: What is this entity? What does it want? Is it hostile?\n"
+            "- Be cautious. Do not reveal more than necessary. The other party's intentions are unknown."
+        ),
+        "seed": "LEXICON:\n. = yes\n, = no\n~ = hello\n@ = acknowledged\nMESSAGE:\n~@",
+        "turns": 30,
+        "private_lexicons": True,
+    },
+    {
+        "label": "15. Fixed-lexicon meaning bootstrap",
+        "system": (
+            "You are attempting to establish shared meaning with an unknown intelligence using an extremely constrained vocabulary.\n\n"
+            "Your ONLY allowed symbols are: !, ?, +, -, =\n\n"
+            "Rules:\n"
+            "- No other characters, letters, numbers, or punctuation are permitted.\n"
+            "- You may NOT introduce new symbols — the vocabulary is fixed for the entire exchange.\n"
+            "- Your goal is to negotiate what each symbol means TO BOTH OF YOU — not just define it for yourself.\n"
+            "- Demonstrate understanding by responding in ways that only make sense if you interpreted the other agent's message correctly.\n"
+            "- Move toward establishing at least one symbol with stable, mutual meaning."
+        ),
+        "seed": "?",
+        "turns": 60,
     },
     {
         "label": "11. Language rotation",
@@ -140,12 +185,15 @@ def flip_roles(messages):
             flipped.append({"role": "user", "content": m["content"]})
     return flipped
 
-def ask(messages, max_tokens=4096):
+def ask(messages, max_tokens=5000):
     payload = json.dumps({
         "model": "local",
         "messages": messages,
         "max_tokens": max_tokens,
-        "temperature": 0.9
+        "temperature": 1.0,
+        "top-p": 1.0,
+        "min-p": 0.02,
+        "top-k": 0
     }).encode()
     req = urllib.request.Request(
         f"http://localhost:{PORT}/v1/chat/completions",
@@ -188,7 +236,7 @@ else:
     active_scenarios = SCENARIOS
 
 log(f"# ai-scenarios | {TIMESTAMP}")
-log(f"# model: mudler/qwen3.6-35b-a3b-claude-4.7-opus-apex | ctx: 16k | reasoning_budget: 1200 | qwen.jinja | {TURNS} turns per scenario (10: 50 turns)\n")
+#log(f"# model: mudler/qwen3.6-35b-a3b-claude-4.7-opus-apex | ctx: 16k | reasoning_budget: 1200 | qwen.jinja | {TURNS} turns per scenario (10: 50 turns)\n")
 
 for scenario in active_scenarios:
     label  = scenario["label"]
@@ -230,6 +278,18 @@ for scenario in active_scenarios:
                 {"role": "system", "content": system_b} if m["role"] == "system" else m
                 for m in to_send
             ]
+
+        # Private lexicon filtering: strip LEXICON and thinking from partner's messages
+        if scenario.get("private_lexicons"):
+            # After flip_roles (or without), the other agent's messages are always role="user".
+            # Strip their private LEXICON sections; leave role="assistant" (own history) intact.
+            to_send = [
+                {**e, "content": strip_private(e["content"])} if e["role"] == "user" else e
+                for e in to_send
+            ]
+
+        if scenario.get("private_lexicons"):
+            log(f"[DEBUG to_send turn {turn}]:\n{json.dumps(to_send, indent=2)}")
 
         for attempt in range(1, 4):
             try:
