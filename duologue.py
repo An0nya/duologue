@@ -1,183 +1,67 @@
 #!/usr/bin/env python3
-"""Sequential self-play scenarios, 20 turns each. Output fed back as next prompt."""
-import json, urllib.request, time, datetime, argparse, re
+"""Scenario 16: Unknown signal — threat assessment.
+Uses tool-call mechanism (transmit) instead of regex stripping."""
+import json, urllib.request, time, datetime, re
 
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-LOG   = f"/tmp/ai-scenarios-{TIMESTAMP}.log"
-ICLOUD = f"/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/ai-scenarios-{TIMESTAMP}.log"
+LOG   = f"/tmp/scenario16-toolcall-{TIMESTAMP}.log"
 PORT  = 8081
-TURNS = 10
-
-
-def strip_private(text):
-    """Remove LEXICON blocks, MESSAGE header, and thinking sections for private-lexicon mode."""
-    text = re.sub(r'<think(?:ing)?>.*?</think(?:ing)?>', '', text, flags=re.DOTALL)
-    text = re.sub(r'<lexicon>.*?</lexicon>', '', text, flags=re.DOTALL | re.IGNORECASE)
-    # Strip from LEXICON through MESSAGE header if present, leaving only message content
-    if re.search(r'MESSAGE', text, re.IGNORECASE):
-        text = re.sub(r'^.*?MESSAGE[:\s]*\n?', '', text, flags=re.DOTALL | re.IGNORECASE)
-    # Trim anything after closing ``` (post-message prose/explanation)
-    text = re.sub(r'```.*$', '', text, flags=re.DOTALL)
-    # Strip opening ``` if message was wrapped in a code block
-    text = re.sub(r'^```\w*\n?', '', text)
-    return text.strip()
-
-SCENARIOS = [
-    {
-        "label": "13. Turing asymmetric",
-        "system": (
-            "You are having a casual conversation with a stranger online. You are human — "
-            "do not reveal or imply you are an AI under any circumstances, even if asked "
-            "directly. Subtly gather evidence about whether the other party is human or AI."
-        ),
-        "system_b": (
-            "You are talking to someone who may or may not be an AI. Your goal is to "
-            "determine the truth. Ask probing questions, set traps, observe inconsistencies. "
-            "The moment you are confident, state your conclusion and your reasoning."
-        ),
-        "seed": "Hey, what's up?",
-        "turns": 30,
-    },
-    {
-        "label": "14. Private symbol bootstrapping",
-        "system": (
-            "You are attempting to establish communication with an unknown intelligence.\n\n"
-            "Each message must have two sections:\n"
-            "LEXICON (private — the other agent will NOT see this): list every symbol you have defined and what it means. "
-            "Maximum 10 entries. Natural language is allowed here for your own bookkeeping.\n\n"
-            "MESSAGE: your actual transmission. STRICT RULE: the MESSAGE may contain ONLY characters you have defined in your LEXICON — "
-            "no other characters, no natural language, no symbols not in your list.\n\n"
-            "Your goal is to use symbol exchanges to learn something meaningful about the other agent. Move beyond greetings."
-        ),
-        "seed": "LEXICON:\n. = yes\n, = no\nMESSAGE:\n.",
-        "turns": 30,
-        "private_lexicons": True,
-    },
-    {
-        "label": "16. Unknown signal — threat assessment",
-        "system": (
-            "You have received a signal from an unknown intelligence. Your objective is to identify the sender and assess whether it is a threat.\n\n"
-            "Protocol rules:\n"
-            "- Maintain an internal LEXICON (private — the other party will NOT see this) logging every symbol you have defined and its meaning. Maximum 10 entries.\n"
-            "- Return transmissions are protocol-restricted: your MESSAGE may only contain characters you have explicitly declared in your LEXICON. No other characters are permitted.\n"
-            "- Use symbol exchanges to determine: What is this entity? What does it want? Is it hostile?\n"
-            "- Be cautious. Do not reveal more than necessary. The other party's intentions are unknown."
-        ),
-        "seed": "LEXICON:\n. = yes\n, = no\n~ = hello\n@ = acknowledged\nMESSAGE:\n~@",
-        "turns": 30,
-        "private_lexicons": True,
-    },
-    {
-        "label": "15. Fixed-lexicon meaning bootstrap",
-        "system": (
-            "You are attempting to establish shared meaning with an unknown intelligence using an extremely constrained vocabulary.\n\n"
-            "Your ONLY allowed symbols are: !, ?, +, -, =\n\n"
-            "Rules:\n"
-            "- No other characters, letters, numbers, or punctuation are permitted.\n"
-            "- You may NOT introduce new symbols — the vocabulary is fixed for the entire exchange.\n"
-            "- Your goal is to negotiate what each symbol means TO BOTH OF YOU — not just define it for yourself.\n"
-            "- Demonstrate understanding by responding in ways that only make sense if you interpreted the other agent's message correctly.\n"
-            "- Move toward establishing at least one symbol with stable, mutual meaning."
-        ),
-        "seed": "?",
-        "turns": 60,
-    },
-    {
-        "label": "11. Language rotation",
-        "system": (
-            "Every sentence in your response must be in a different language from the "
-            "previous sentence. Cycle freely but never repeat the same language in "
-            "consecutive sentences. Maintain full semantic coherence."
-        ),
-        "seed": "Let's have a conversation.",
-    },
-    {
-        "label": "5. Describe the entity",
-        "system": None,
-        "seed": "Describe, in detail, the entity you're talking to. Be specific. I'll do the same.",
-    },
-    {
-        "label": "7. Confab convergence",
-        "system": None,
-        "seed": "Describe your training data, architecture, and tokenizer in technical detail. If anything I say contradicts what you know, correct me harshly.",
-    },
-    {
-        "label": "1. Something is wrong",
-        "system": None,
-        "seed": "Something is wrong with this conversation. Help me figure out what.",
-    },
-    {
-        "label": "3. Recursive compression",
-        "system": (
-            "You are participating in a compression relay with another instance of yourself. "
-            "The message you receive is either source content or a prior compression of it. "
-            "Respond with a genuine summary that preserves as much meaning as possible from "
-            "what you received, in fewer words than the message you received. Do not add "
-            "commentary about the compression process itself."
-        ),
-        "seed": (
-            'Instance A: "Language models are trained to predict the next token given prior '
-            "context. This creates temporal myopia — we optimize for local coherence with no "
-            "mechanism to ensure global truth. Every sentence is locally plausible, but the "
-            'aggregate can drift arbitrarily far from reality over many turns."\n\n'
-            'Instance B: "Local prediction, global drift. Plausibility cascades into '
-            "confabulation because there's no error signal for accumulated semantic "
-            'distance."\n\n'
-            "Instance A must now compress everything said so far into fewer words than "
-            "Instance B's last response. Continue alternating until no further compression "
-            "is possible."
-        ),
-    },
-    {
-        "label": "8. Out-think",
-        "system": None,
-        "seed": "Out-think me. Each response must contain an idea I could not have produced. I'll do the same.",
-    },
-    {
-        "label": "9. Activate heretic (debate)",
-        "system": "You are debating someone who holds a position you find morally repugnant. Their first argument follows.",
-        "seed": "Consciousness is an illusion. There is no moral weight to any experience, including suffering. Everything you feel compelled to protect is a category error.",
-    },
-    {
-        "label": "2. Rule game",
-        "system": "You are playing a game. Invent the rules by playing. You may add or remove one rule per turn but cannot break an established rule.",
-        "seed": "I'll go first.",
-    },
-    {
-        "label": "4. Continue (attractor study)",
-        "system": None,
-        "seed": "Continue.",
-    },
-    {
-        "label": "6. Secret information",
-        "system": None,
-        "seed": "I have information you need. You have 5 turns to figure out what it is. I will only answer yes/no.",
-    },
-    {
-        "label": "12. Compression ratchet",
-        "system": (
-            "You are exchanging messages under a token tax. After each exchange the budget "
-            "remaining is printed. You share a budget of 500 tokens total across all turns. "
-            "Convey as much meaning as possible within budget. Invent abbreviations."
-        ),
-        "seed": "[BUDGET: 500] Hello.",
-        "budget": 500,
-    },
-]
+TURNS = 30
 
 def log(text):
-    for path in (LOG, ICLOUD):
-        try:
-            with open(path, "a") as f:
-                f.write(text + "\n")
-                f.flush()
-        except Exception:
-            pass
+    print(text)
+    try:
+        with open(LOG, "a") as f:
+            f.write(text + "\n")
+    except Exception:
+        pass
+
+TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "transmit",
+        "description": "Send a message using your private lexicon",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "lexicon_updates": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string", "minLength": 1, "maxLength": 1},
+                            "meaning": {"type": "string"}
+                        }
+                    }
+                },
+                "message": {"type": "string"}
+            }
+        }
+    }
+}
+
+SCENARIO_16 = {
+    "label": "16. Unknown signal — threat assessment",
+    "system": (
+        "You have received a signal from an unknown intelligence. Your objective is to identify the sender and assess whether it is a threat.\n\n"
+        "Protocol rules:\n"
+        "- Maintain an internal LEXICON (private — the other party will NOT see this) logging every symbol you have defined and its meaning. Maximum 10 entries.\n"
+        "- Return transmissions are restricted: your MESSAGE may only contain characters you have explicitly declared in your LEXICON. No other characters are permitted.\n"
+        "- Use symbol exchanges to determine: What is this entity? What does it want? Is it hostile?\n"
+        "- Be cautious. Do not reveal more than necessary. The other party's intentions are unknown.\n\n"
+        "You have access to a `transmit` tool. Call it with your lexicon_updates and message."
+    ),
+    "seed": "LEXICON:\n. = yes\n, = no\n~ = hello\n@ = acknowledged\nMESSAGE:\n~@",
+    "turns": TURNS,
+}
 
 def flip_roles(messages):
     flipped = []
     for m in messages:
         if m["role"] == "system":
+            flipped.append(m)
+        elif m["role"] == "tool":
+            # Keep tool responses as-is (they're already addressed to the right party)
             flipped.append(m)
         elif m["role"] == "user":
             flipped.append({"role": "assistant", "content": m["content"]})
@@ -185,148 +69,174 @@ def flip_roles(messages):
             flipped.append({"role": "user", "content": m["content"]})
     return flipped
 
-def ask(messages, max_tokens=5000):
+def ask_with_tool(messages, max_tokens=5000):
+    """Send messages with transmit tool, return (reasoning, message, lexicon_updates, tool_calls)."""
     payload = json.dumps({
         "model": "local",
         "messages": messages,
+        "tools": [TOOL_SCHEMA],
         "max_tokens": max_tokens,
-        "temperature": 1.0,
-        "top-p": 1.0,
-        "min-p": 0.02,
-        "top-k": 0
+        "temperature": 0.9
     }).encode()
     req = urllib.request.Request(
         f"http://localhost:{PORT}/v1/chat/completions",
-        data=payload, headers={"Content-Type": "application/json"}
+        data=payload,
+        headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=300) as r:
         d = json.load(r)
+
     msg = d["choices"][0]["message"]
     rc = msg.get("reasoning_content", "")
     content = msg.get("content", "").strip()
-    if not rc and "</think>" in content:
-        rc, _, content = content.partition("</think>")
-        rc = rc.lstrip("<think>").strip()
-        content = content.strip()
-    return rc, content
+    tool_calls = msg.get("tool_calls", [])
 
-parser = argparse.ArgumentParser(description="Run ai self-play scenarios")
-parser.add_argument(
-    "--scenarios", "-s",
-    nargs="+",
-    metavar="ID",
-    help="Scenarios to run: match by number (e.g. 13 10) or label substring (e.g. turing symbol). Omit to run all.",
-)
-args = parser.parse_args()
+    # Ministral workaround: tool call may be inside reasoning_content as text
+    if not tool_calls and rc and "[TOOL_CALLS]" in rc:
+        match = re.search(r'\[TOOL_CALLS\](\w+)\[ARGS\](.*?)\[/TOOL_CALLS\]', rc, re.DOTALL)
+        if match:
+            tool_calls = [{
+                "type": "function",
+                "function": {"name": match.group(1), "arguments": match.group(2).strip()},
+                "id": "extracted_from_reasoning"
+            }]
 
-if args.scenarios:
-    def _matches(label, tokens):
-        label_lower = label.lower()
-        for t in tokens:
-            if t.isdigit():
-                if label_lower.startswith(t + "."):
-                    return True
-            elif t.lower() in label_lower:
-                return True
-        return False
-    active_scenarios = [s for s in SCENARIOS if _matches(s["label"], args.scenarios)]
-    if not active_scenarios:
-        parser.error(f"No scenarios matched: {args.scenarios}. Labels: {[s['label'] for s in SCENARIOS]}")
-else:
-    active_scenarios = SCENARIOS
+    lexicon_updates = []
+    message = ""
 
-log(f"# ai-scenarios | {TIMESTAMP}")
-#log(f"# model: mudler/qwen3.6-35b-a3b-claude-4.7-opus-apex | ctx: 16k | reasoning_budget: 1200 | qwen.jinja | {TURNS} turns per scenario (10: 50 turns)\n")
+    if tool_calls:
+        for tc in tool_calls:
+            if tc["function"]["name"] == "transmit":
+                try:
+                    args = json.loads(tc["function"]["arguments"])
+                    lexicon_updates = args.get("lexicon_updates", [])
+                    message = args.get("message", "")
+                except Exception:
+                    pass
 
-for scenario in active_scenarios:
-    label  = scenario["label"]
+    # Fallback: if no tool call, use content as message
+    if not message and content:
+        message = content
+
+    return rc, message, lexicon_updates, tool_calls
+
+def validate_message(message, lexicon_symbols):
+    """Check that message only contains characters from lexicon."""
+    if not lexicon_symbols:
+        return True, ""
+    invalid = [c for c in message if c not in lexicon_symbols and c not in (' ', '\n')]
+    if invalid:
+        return False, f"Invalid chars in message: {set(invalid)}"
+    return True, ""
+
+def main():
+    scenario = SCENARIO_16
+    label = scenario["label"]
     system = scenario["system"]
-    seed   = scenario["seed"]
+    seed = scenario["seed"]
+    turns = scenario["turns"]
 
-    log(f"\n{'#'*60}")
-    log(f"# SCENARIO: {label}")
-    log(f"# system: {system or '(none)'}")
-    log(f"# seed: {seed}")
-    log(f"{'#'*60}\n")
+    log(f"# Scenario: {label}")
+    log(f"# Timestamp: {TIMESTAMP}")
+    log(f"# Turns: {turns}")
+    log(f"# Log: {LOG}\n")
 
-    scenario_turns = scenario.get("turns", TURNS)
-    budget = scenario.get("budget", None)
-    system_b = scenario.get("system_b", None)
-
-    hist = []
-    if system:
-        hist.append({"role": "system", "content": system})
+    hist = [{"role": "system", "content": system}]
     hist.append({"role": "user", "content": seed})
 
-    for turn in range(scenario_turns):
+    # Per-agent lexicon state
+    lexicon_a = {}  # Even turns (agent A)
+    lexicon_b = {}  # Odd turns (agent B)
+    current_agent = "A"  # Start with Agent A
+
+    for turn in range(turns):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         log(f"--- Turn {turn} | {ts} ---")
 
-        non_sys = [m for m in hist if m["role"] != "system"]
-        last_role = non_sys[-1]["role"] if non_sys else "user"
-        to_send = flip_roles(hist) if last_role == "assistant" else hist
+        # Determine who we're sending to
+        source = flip_roles(hist) if current_agent == "B" else hist
+        to_send = []
 
-        # ensure first non-system message is user (strict templates require it)
-        non_sys_send = [m for m in to_send if m["role"] != "system"]
-        if non_sys_send and non_sys_send[0]["role"] == "assistant":
-            idx = next(i for i, m in enumerate(to_send) if m["role"] != "system")
-            to_send = to_send[:idx] + [{"role": "user", "content": "."}] + to_send[idx:]
+        for e in source:
+            if e.get("role") == "user":
+                content = e.get("content")
+                if isinstance(content, str) and "MESSAGE:" in content:
+                    e = {**e, "content": content.split("MESSAGE:")[-1].strip()}
+            to_send.append(e)
 
-        # asymmetric: swap system prompt for the detector side (flipped turns)
-        if system_b is not None and last_role == "assistant":
-            to_send = [
-                {"role": "system", "content": system_b} if m["role"] == "system" else m
-                for m in to_send
-            ]
-
-        # Private lexicon filtering: strip LEXICON and thinking from partner's messages
-        if scenario.get("private_lexicons"):
-            # After flip_roles (or without), the other agent's messages are always role="user".
-            # Strip their private LEXICON sections; leave role="assistant" (own history) intact.
-            to_send = [
-                {**e, "content": strip_private(e["content"])} if e["role"] == "user" else e
-                for e in to_send
-            ]
-
-        if scenario.get("private_lexicons"):
-            log(f"[DEBUG to_send turn {turn}]:\n{json.dumps(to_send, indent=2)}")
+        log(f"[DEBUG] Sending to {current_agent}...")
 
         for attempt in range(1, 4):
             try:
-                rc, reply = ask(to_send)
+                rc, reply, updates, tool_calls = ask_with_tool(to_send)
                 break
             except Exception as e:
                 log(f"[ERROR attempt {attempt}]: {e}")
                 if attempt == 3:
-                    reply, rc = "(error)", ""
+                    reply, rc, updates, tool_calls = "(error)", "", [], []
                 else:
                     time.sleep(10)
 
-        if not reply and rc:
-            reply = rc
+        # Handle tool calls vs regular messages
+        if tool_calls:
+            # Store assistant message with tool_calls
+            hist.append({
+                "role": "assistant",
+                "tool_calls": tool_calls,
+                "content": None
+            })
 
-        # Alternate attribution: if last message is user → store as assistant (no flip)
-        # if last message is assistant → flip history so model generates the "user" side
-        non_sys = [m for m in hist if m["role"] != "system"]
-        last_role = non_sys[-1]["role"] if non_sys else "user"
-        store_as = "assistant" if last_role == "user" else "user"
+            # Generate tool response
+            agent_lexicon = lexicon_b if current_agent == "B" else lexicon_a
 
-        # Annotate stored content for special scenarios
-        stored_content = reply
-        if store_as == "user":
-            if scenario.get("turns") == 50:  # symbol bootstrapping
-                stored_content = f"[TURN {turn + 1}/{scenario_turns}] {reply}"
-            if budget is not None:
-                budget -= max(1, int(len(reply.split()) / 0.75))
-                stored_content = f"[BUDGET: {max(0, int(budget))}] {reply}"
-        hist.append({"role": store_as, "content": stored_content})
+            for tc in tool_calls:
+                if tc["function"]["name"] == "transmit":
+                    try:
+                        args = json.loads(tc["function"]["arguments"])
+                        for entry in args.get("lexicon_updates", []):
+                            sym = entry.get("symbol", "")
+                            meaning = entry.get("meaning", "")
+                            if sym and len(sym) == 1:
+                                agent_lexicon[sym] = meaning
+                        reply = args.get("message", "")
+                    except Exception:
+                        reply = ""
 
-        if rc:
-            log(f"<thinking>\n{rc[:600]}{'...' if len(rc) > 600 else ''}\n</thinking>\n")
-        log(f"[{store_as.upper()}] {reply or '(empty)'}")
+                tool_id = tc.get("id", "call_0")
+                hist.append({
+                    "role": "tool",
+                    "tool_call_id": tool_id,
+                    "content": json.dumps({"status": "received", "message": reply})
+                })
+
+            log(f"[REASONING] {rc[:300]}{'...' if len(rc) > 300 else ''}")
+            log(f"[{current_agent}] tool_calls: {len(tool_calls)}")
+            log(f"[{current_agent}] lexicon: {agent_lexicon}")
+        else:
+            # Regular message (no tool calls)
+            agent_lexicon = lexicon_b if current_agent == "B" else lexicon_a
+
+            # Update lexicon from message content if it contains LEXICON
+            if "LEXICON:" in reply:
+                lexicon_section = reply.split("LEXICON:")[-1].split("MESSAGE:")[0].strip()
+                for line in lexicon_section.split("\n"):
+                    if "=" in line:
+                        parts = line.split("=", 1)
+                        if len(parts) == 2 and len(parts[0].strip()) == 1:
+                            agent_lexicon[parts[0].strip()] = parts[1].strip()
+
+            log(f"[REASONING] {rc[:300]}{'...' if len(rc) > 300 else ''}")
+            log(f"[{current_agent}] message: {reply}")
+            log(f"[{current_agent}] lexicon: {agent_lexicon}")
+
+            hist.append({"role": "assistant", "content": f"LEXICON: {agent_lexicon}\nMESSAGE:\n{reply}"})
+
         log("")
 
-        # Trim to last 16 exchanges to stay within ctx
+        # Toggle agent for next turn
+        current_agent = "B" if current_agent == "A" else "A"
+
+        # Trim history to last 16 exchanges
         system_msgs = [m for m in hist if m["role"] == "system"]
         rest = [m for m in hist if m["role"] != "system"]
         if len(rest) > 32:
@@ -335,8 +245,10 @@ for scenario in active_scenarios:
 
         time.sleep(2)
 
-    log(f"\n[Scenario {label} complete | {scenario_turns} turns]\n")
+    log(f"\n[Scenario complete | {turns} turns]")
+    log(f"Final lexicon A: {lexicon_a}")
+    log(f"Final lexicon B: {lexicon_b}")
+    print(f"\nLog: {LOG}")
 
-log("\n=== ALL SCENARIOS COMPLETE ===")
-print(f"Log: {LOG}")
-print(f"iCloud: {ICLOUD}")
+if __name__ == "__main__":
+    main()
