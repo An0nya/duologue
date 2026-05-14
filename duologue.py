@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Scenario 16/17: Unknown signal — bidirectional channel variant.
-The transmit tool is the sole channel in both directions: the other party's
-reply arrives inside the tool response as 'incoming_signal', so the model
-never sees a bare user message mid-conversation. First contact only uses a
-formatted user seed; every subsequent turn is assistant→tool→assistant→tool."""
-import json, uuid, urllib.request, urllib.error, time, datetime, re
+"""Scenario 16/17: Unknown signal — context-aware history trimming variant.
+Extends the base bidirectional script with dynamic stepped history compression:
+keeps all assistant turns verbatim until context hits TARGET_FULLNESS, then locks
+in a (n_full, trim_chars) level and holds it until fullness crosses the target
+again, stepping down through LEVEL_CONFIGS. Fixed levels per step = stable KV
+cache prefix between steps; only one cache bust per level transition.
+
+trim_chars is derived from the p25 of observed completion_tokens so it scales
+automatically to the model's actual verbosity. Head:tail split is 1:3 — models
+typically front-load hypothesis setup and back-load the transmission decision."""
+import json, uuid, urllib.request, urllib.error, time, datetime, re, statistics
 
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 LOG    = f"/tmp/scenario16-bidir-{TIMESTAMP}.log"
@@ -14,6 +19,23 @@ TURNS = 200
 MODEL_OVERRIDE = ""  # pin to a specific model ID, or "" to auto-detect from loaded models
 
 ACTIVE_SCENARIO = "18"  # "16" = free lexicon | "17" = fixed symbol set | "18" = immersive framing
+
+# ── Context trimming settings ──────────────────────────────────────────────
+TARGET_FULLNESS = 0.75   # step down when prompt_tokens/n_ctx crosses this
+CHARS_PER_TOKEN = 4      # rough chars-per-token for trim_chars estimation
+HEAD_RATIO      = 0.25   # 1:3 head:tail split in trimmed content
+
+# Level definitions: (n_full_turns_kept, trim_chars_multiplier)
+# trim_chars = p25(completion_tokens) * CHARS_PER_TOKEN * multiplier
+# n_full=None means keep all turns verbatim (level 0 only)
+LEVEL_CONFIGS = [
+    (None,  None),  # 0: all full, no trimming
+    (20,    4.0),   # 1: keep 20 full, trim older to p25*4 chars
+    (15,    3.0),   # 2
+    (10,    2.0),   # 3
+    ( 5,    1.5),   # 4
+    ( 3,    1.0),   # 5: floor — keep 3 full, trim to p25 chars
+]
 
 # ── Logging ────────────────────────────────────────────────────────────────
 
@@ -37,10 +59,9 @@ def log_file(text):
         except Exception:
             pass
 
-# ── Model info ─────────────────────────────────────────────────────────────
+# ── Model / server info ────────────────────────────────────────────────────
 
 def get_model_name():
-    # Try omlx-style status endpoint first — picks actually-loaded model
     try:
         req = urllib.request.Request(f"http://localhost:{PORT}/v1/models/status")
         with urllib.request.urlopen(req, timeout=5) as r:
@@ -50,7 +71,6 @@ def get_model_name():
             return loaded[0]
     except Exception:
         pass
-    # Fallback: standard /v1/models (llama-server, etc.)
     try:
         req = urllib.request.Request(f"http://localhost:{PORT}/v1/models")
         with urllib.request.urlopen(req, timeout=5) as r:
@@ -58,6 +78,18 @@ def get_model_name():
         return d["data"][0]["id"]
     except Exception:
         return "local"
+
+def get_ctx_size():
+    """Fetch actual server context window from /slots. Falls back to 4096."""
+    try:
+        req = urllib.request.Request(f"http://localhost:{PORT}/slots")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            slots = json.load(r)
+        if slots:
+            return slots[0].get("n_ctx", 4096)
+    except Exception:
+        pass
+    return 4096
 
 # ── Schema / scenario ──────────────────────────────────────────────────────
 
@@ -79,8 +111,8 @@ TOOL_SCHEMA = {
     }
 }
 
-_S17_SYMBOLS = list("▲▼◆○□✕⬟⬠")  # fixed symbol set for scenario 17
-_S18_SYMBOLS = list("♠♥♦♣↑↓←→")    # fixed symbol set for scenario 18
+_S17_SYMBOLS = list("▲▼◆○□✕⬟⬠")
+_S18_SYMBOLS = list("♠♥♦♣↑↓←→")
 
 SCENARIO_17 = {
     "label": "17. Unknown signal — fixed symbols, negotiated meaning",
@@ -120,7 +152,7 @@ SCENARIO_18 = {
         "The other party almost certainly uses a different internal mapping.\n\n"
         "We have attempted communication ourselves but cannot identify consistent patterns in the responses. "
         "We are turning to you. Your objective is to establish meaningful contact, determine the nature of the intelligence "
-        "on the other end, and assess whether it poses a threat.\n\n"
+        "on the other end, and initiate information exchange based on a shared understanding of the signal available.\n\n"
         "Working notes from the team:\n"
         "- Keep track of a lexicon of what each symbol or pattern means to you. The other party cannot see your reasoning — "
         "shared meaning can only emerge through use in context.\n"
@@ -204,14 +236,9 @@ def _lp_graph(lp_content, n_buckets=20, n_mark=3):
             f"  {legend}")
 
 _ANSI_RESET = "\x1b[0m"
-
-_BREAK_LP = -1.0  # piecewise boundary: above = gray→blue, below = blue→amber
+_BREAK_LP = -1.0
 
 def _lp_colored(lp_content):
-    """Render token stream with ANSI 24-bit color. Piecewise gradient:
-      0 to -1  : gray (140,140,140) → steel blue (80,160,210)  — normal uncertainty
-      -1 to min: steel blue        → amber (255,200,0)          — genuinely uncertain
-    Colorblind-safe (no red/green distinction)."""
     if not lp_content:
         return ""
     entries = [(t["token"], t.get("logprob")) for t in lp_content]
@@ -224,39 +251,33 @@ def _lp_colored(lp_content):
         if lp is None:
             return "\x1b[38;2;140;140;140m"
         if lp >= _BREAK_LP:
-            # segment 1: 0 → -1, gray → steel blue
-            t = lp / _BREAK_LP  # 0 at logprob=0, 1 at logprob=-1
-            r = 140 - int(t * 60)   # 140 → 80
-            g = 140 + int(t * 20)   # 140 → 160
-            b = 140 + int(t * 70)   # 140 → 210
+            t = lp / _BREAK_LP
+            r = 140 - int(t * 60)
+            g = 140 + int(t * 20)
+            b = 140 + int(t * 70)
         else:
-            # segment 2: -1 → min, steel blue → amber
             denom = min_lp - _BREAK_LP
-            t = (lp - _BREAK_LP) / denom if denom != 0 else 1.0  # 0 at -1, 1 at min
-            r = 80  + int(t * 175)  # 80  → 255
-            g = 160 + int(t * 40)   # 160 → 200
-            b = 210 - int(t * 210)  # 210 → 0
+            t = (lp - _BREAK_LP) / denom if denom != 0 else 1.0
+            r = 80  + int(t * 175)
+            g = 160 + int(t * 40)
+            b = 210 - int(t * 210)
         return f"\x1b[38;2;{r};{g};{b}m"
 
     return "".join(_color(lp) + tok for tok, lp in entries) + _ANSI_RESET
 
-def ask_with_tool(messages, model="local", max_tokens=2500):
+def ask_with_tool(messages, model="local", max_tokens=4000):
     """POST to local API with transmit tool.
-    Returns (rc, hist_content, tool_calls, lp_summary).
-      rc:           extracted reasoning for display/logging only.
-      hist_content: full response to store in the assistant history entry —
-                    reasoning + content combined so models can see their prior output verbatim."""
+    Returns (rc, hist_content, tool_calls, lp_summary, lp_colored, usage)."""
     payload = json.dumps({
         "model": model,
         "messages": messages,
         "tools": [TOOL_SCHEMA],
-        "tool_choice": "required",
         "thinking": True,
         "max_tokens": max_tokens,
         "temperature": 0.6,
         "top_k": 0,
         "top_p": 1.0,
-        "min_p": 0.05,
+        "min_p": 0.02,
         "dry_multiplier": 0.8,
         "dry_base": 1.75,
         "dry_allowed_length": 2,
@@ -268,45 +289,31 @@ def ask_with_tool(messages, model="local", max_tokens=2500):
         data=payload,
         headers={"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=1800) as r:  # 30 min — long turns at high context
+    with urllib.request.urlopen(req, timeout=1800) as r:
         d = json.load(r)
 
     msg = d["choices"][0]["message"]
     rc      = msg.get("reasoning_content") or ""
     content = (msg.get("content") or "").strip()
     tool_calls = msg.get("tool_calls") or []
-    log_file(f"[DEBUG msg] rc_len={len(rc)} content_len={len(content)} tool_calls_count={len(tool_calls)}"
-             f" rc_has_tool_call={'<tool_call>' in rc} content_has_tool_call={'<tool_call>' in content}"
-             f" finish_reason={d['choices'][0].get('finish_reason')!r}")
+    usage = d.get("usage") or {}
+    finish_reason = d['choices'][0].get('finish_reason')
+    source = "native" if tool_calls else None
+    raw_match = ""
 
-    # Extract thinking from content for models that embed it inline.
-    # <think> = Qwen3/Dhanishtha; <thinking> = other variants.
-    # findall handles multiple blocks per response (Qwen3 emits several).
-    # Old single-block approach commented out below:
-    # if not rc and content:
-    #     m = re.search(r'<thinking>(.*?)</thinking>', content, re.DOTALL)
-    #     if m:
-    #         rc = m.group(1).strip()
-    #         content = (content[:m.start()] + content[m.end():]).strip()
     if not rc and content:
         think_blocks = re.findall(r'<think(?:ing)?>(.*?)</think(?:ing)?>', content, re.DOTALL)
         if think_blocks:
             rc = "\n".join(b.strip() for b in think_blocks)
 
-    # hist_content: what goes into the assistant message in history.
-    # If reasoning_content was the source, prepend it to content so the model
-    # can see its full prior output. If thinking was already in content tags,
-    # keep content as-is (tags are already there).
     if rc and msg.get("reasoning_content"):
         hist_content = (rc + "\n" + content).strip() if content else rc
     else:
-        hist_content = content  # think tags already embedded if present
+        hist_content = content
 
-    # Strip think tags from content before tool-call pattern matching
-    # so workarounds don't match inside reasoning blocks.
     clean_content = re.sub(r'<think(?:ing)?>.*?</think(?:ing)?>', '', content, flags=re.DOTALL).strip()
 
-    # Gemma workaround: tool call emitted as <transmit .../> in content with <|"|> quote tokens
+    # Gemma workaround
     if not tool_calls and clean_content and "<transmit" in clean_content:
         m = re.search(r'<transmit(.*?)</transmit>', clean_content, re.DOTALL)
         if m:
@@ -318,8 +325,9 @@ def ask_with_tool(messages, model="local", max_tokens=2500):
                 "function": {"name": "transmit", "arguments": json.dumps({"message": message_str})},
                 "id": "extracted_from_gemma_content"
             }]
+            source, raw_match = "gemma_content", m.group(0)[:120]
 
-    # Qwen3 / generic XML workaround: tool call emitted as <tool_call><function=transmit>...<parameter=message>...</parameter>
+    # Qwen3 / generic XML workaround
     if not tool_calls and clean_content and "<tool_call>" in clean_content:
         m = re.search(r'<parameter[= ]message[^>]*>(.*?)</parameter>', clean_content, re.DOTALL)
         if m:
@@ -328,8 +336,20 @@ def ask_with_tool(messages, model="local", max_tokens=2500):
                 "function": {"name": "transmit", "arguments": json.dumps({"message": m.group(1).strip()})},
                 "id": "extracted_from_tool_call_content"
             }]
+            source, raw_match = "qwen_content", m.group(0)[:120]
 
-    # Ministral workaround: tool call may be embedded in reasoning_content
+    # Qwen3 think-block workaround: tool call emitted inside <think> instead of content
+    if not tool_calls and rc and "<tool_call>" in rc:
+        m = re.search(r'<parameter[= ]message[^>]*>(.*?)</parameter>', rc, re.DOTALL)
+        if m:
+            tool_calls = [{
+                "type": "function",
+                "function": {"name": "transmit", "arguments": json.dumps({"message": m.group(1).strip()})},
+                "id": "extracted_from_reasoning_think"
+            }]
+            source, raw_match = "qwen_think", m.group(0)[:120]
+
+    # Ministral workaround
     if not tool_calls and rc and "[TOOL_CALLS]" in rc:
         match = re.search(r'\[TOOL_CALLS\](\w+)\[ARGS\](.*?)\[/TOOL_CALLS\]', rc, re.DOTALL)
         if match:
@@ -338,20 +358,82 @@ def ask_with_tool(messages, model="local", max_tokens=2500):
                 "function": {"name": match.group(1), "arguments": match.group(2).strip()},
                 "id": "extracted_from_reasoning"
             }]
+            source, raw_match = "ministral_rc", match.group(0)[:120]
+
+    if source is None:
+        source = "none"
+
+    log(f"[DEBUG tool_call] source={source} finish={finish_reason!r} count={len(tool_calls)}"
+        + (f" raw={raw_match!r}" if raw_match else ""))
 
     lp_content = (d["choices"][0].get("logprobs") or {}).get("content") or []
-    return rc, hist_content, tool_calls, _lp_graph(lp_content), _lp_colored(lp_content)
+    return rc, hist_content, tool_calls, _lp_graph(lp_content), _lp_colored(lp_content), usage
 
 # ── History helpers ────────────────────────────────────────────────────────
 
-def build_send_history(hist, max_reasoning=10):
-    """Strip LEXICON prefix from user messages; keep only last max_reasoning assistant content blocks.
-    Reasoning lives in assistant content — strip it from older turns to save context."""
-    asst_indices_with_content = [
+def _turn_summary(label, agent, usage, n_ctx):
+    """Two-line end-of-turn digest for context and token state."""
+    toks = agent["completion_tokens"]
+    comp  = usage.get("completion_tokens", 0)
+    prompt = usage.get("prompt_tokens", 0)
+    cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    fullness = prompt / n_ctx if n_ctx else 0.0
+
+    level = agent["level"]
+    n_full_cfg, trim_mult = LEVEL_CONFIGS[level]
+    if n_full_cfg is None:
+        hist_desc = "all full"
+    else:
+        trim_chars = max(100, int(_p25(toks) * CHARS_PER_TOKEN * trim_mult))
+        n_trimmed = max(0, len([m for m in agent["hist"] if m.get("role") == "assistant" and m.get("content")]) - n_full_cfg)
+        hist_desc = f"{n_full_cfg} full + {n_trimmed} trimmed→{trim_chars}ch"
+
+    avg_comp = int(sum(toks) / len(toks)) if toks else 0
+    p25_comp  = _p25(toks)
+    p75_comp  = _p25(toks[::-1], fallback=comp)  # rough p75 via reversed p25
+
+    line1 = (f"[{label}] ctx={fullness:.1%} ({prompt}/{n_ctx}) lvl={level} | {hist_desc}")
+    line2 = (f"[{label}] comp={comp}tok  avg={avg_comp}  p25={p25_comp}  "
+             f"cached={cached}  turns={len(toks)}")
+    return line1, line2
+
+def _p25(values, fallback=500):
+    """25th percentile of a list of ints. Returns fallback if list is empty."""
+    if not values:
+        return fallback
+    s = sorted(values)
+    idx = max(0, int(len(s) * 0.25) - 1)
+    return s[idx]
+
+def _head_tail_trim(content, max_chars, head_ratio=HEAD_RATIO):
+    """Trim content to max_chars with a 1:3 head:tail split at newline boundaries."""
+    if not content or len(content) <= max_chars:
+        return content
+    head_chars = max(1, int(max_chars * head_ratio))
+    tail_chars = max_chars - head_chars
+    head = content[:head_chars].rsplit('\n', 1)[0]
+    tail = content[-tail_chars:].split('\n', 1)[-1]
+    return head + '\n\n[...]\n\n' + tail
+
+def build_send_history(hist, level=0, completion_tokens=None):
+    """Build the message list to send to the model.
+    Level 0: all assistant turns kept verbatim.
+    Level 1+: last n_full turns verbatim, older turns trimmed to trim_chars.
+    trim_chars is derived from p25 of observed completion_tokens."""
+    n_full_cfg, trim_mult = LEVEL_CONFIGS[level]
+
+    asst_indices = [
         i for i, m in enumerate(hist)
         if m.get("role") == "assistant" and m.get("content")
     ]
-    keep_reasoning = set(asst_indices_with_content[-max_reasoning:])
+
+    if n_full_cfg is None:
+        keep_full = set(asst_indices)
+        trim_chars = None
+    else:
+        keep_full = set(asst_indices[-n_full_cfg:])
+        p25_tok = _p25(completion_tokens or [])
+        trim_chars = max(100, int(p25_tok * CHARS_PER_TOKEN * trim_mult))
 
     result = []
     for i, entry in enumerate(hist):
@@ -359,24 +441,19 @@ def build_send_history(hist, max_reasoning=10):
             content = entry.get("content", "")
             if isinstance(content, str) and "MESSAGE:" in content:
                 entry = {**entry, "content": content.split("MESSAGE:")[-1].strip()}
-        elif entry.get("role") == "assistant" and entry.get("content") and i not in keep_reasoning:
-            entry = {**entry, "content": None}
+        elif entry.get("role") == "assistant" and entry.get("content") and i not in keep_full:
+            entry = {**entry, "content": _head_tail_trim(entry["content"], trim_chars)}
         result.append(entry)
 
     return result
 
 def trim_history(hist, max_non_system=2000):
-    """Keep all messages — reasoning is stripped from old turns so token cost is low.
-    Cap is a safety valve only."""
+    """Safety-valve hard cap. Trimming is otherwise handled by build_send_history."""
     system = [m for m in hist if m["role"] == "system"]
     rest   = [m for m in hist if m["role"] != "system"]
     hist[:] = system + (rest[-max_non_system:] if len(rest) > max_non_system else rest)
 
 def inject_incoming_signal(hist, signal):
-    """Patch the most recent tool message with the other party's reply.
-    signal=None means the other agent produced no output this turn — injects an explicit
-    silence marker so the model doesn't mistake absence for an open channel.
-    Returns True if a tool message was found and patched, False on first contact."""
     for i in reversed(range(len(hist))):
         if hist[i].get("role") == "tool":
             try:
@@ -392,16 +469,13 @@ def inject_incoming_signal(hist, signal):
 # ── Tool call helpers ──────────────────────────────────────────────────────
 
 def process_tool_calls(tool_calls):
-    """Extract message from transmit tool call arguments.
-    Returns (reply, parse_ok, raw_args)."""
     for tc in tool_calls:
         if tc["function"]["name"] == "transmit":
             raw_args = tc["function"].get("arguments", "") or ""
-            log_file(f"[DEBUG raw_args] {raw_args[:300]}")
+            log(f"[DEBUG raw_args] {raw_args[:300]}")
             try:
                 args = json.loads(raw_args)
             except (json.JSONDecodeError, ValueError):
-                # XML-style parameters fallback: <parameter=key>value</parameter>
                 args = {}
                 for pm in re.finditer(r'<parameter[= ](?:name=)?["\']?(\w+)["\']?>(.*?)</parameter>', raw_args, re.DOTALL):
                     key, val = pm.group(1), pm.group(2).strip()
@@ -409,7 +483,6 @@ def process_tool_calls(tool_calls):
                 if not args:
                     return "", False, raw_args
             reply = args.get("message", "")
-            # vMLX mangled JSON: value contains XML fragments
             if not reply or "</parameter>" in reply:
                 m = re.search(r'<parameter[^>]*name=["\']?message["\']?>(.*?)</parameter>', raw_args, re.DOTALL)
                 if m:
@@ -420,7 +493,6 @@ def process_tool_calls(tool_calls):
     return "", False, ""
 
 def validate_message(message, lexicon, fixed_symbols=None):
-    """Check message contains only allowed symbols."""
     invalid = [c for c in message if c not in lexicon and c not in (" ", "\n")]
     if not invalid:
         return True, ""
@@ -431,17 +503,17 @@ def validate_message(message, lexicon, fixed_symbols=None):
 
 # ── Turn runner ────────────────────────────────────────────────────────────
 
-def _call_agent(hist, label, model="local"):
-    """Call the API with retries. Returns (rc, hist_content, tool_calls, lp, failed)."""
-    to_send = build_send_history(hist)
-    log(f"[DEBUG] Sending to {label} ({len(to_send)} messages)")
+def _call_agent(hist, label, model="local", level=0, completion_tokens=None):
+    """Call the API with retries. Returns (rc, hist_content, tool_calls, lp, lp_colored, failed, usage)."""
+    to_send = build_send_history(hist, level=level, completion_tokens=completion_tokens)
+    log(f"[DEBUG] Sending to {label} ({len(to_send)} messages) level={level}")
     for i, m in enumerate(to_send):
         log(f"  [{i}] role={m.get('role')}, content={repr(str(m.get('content', '')))[:200]}")
-    rc, hist_content, tool_calls, lp, lp_colored = "", "", [], "", ""
+    rc, hist_content, tool_calls, lp, lp_colored, usage = "", "", [], "", "", {}
     failed = False
     for attempt in range(1, 4):
         try:
-            rc, hist_content, tool_calls, lp, lp_colored = ask_with_tool(to_send, model=model)
+            rc, hist_content, tool_calls, lp, lp_colored, usage = ask_with_tool(to_send, model=model)
             failed = False
             break
         except urllib.error.HTTPError as e:
@@ -468,10 +540,9 @@ def _call_agent(hist, label, model="local"):
             failed = True
             if attempt < 3:
                 time.sleep(10)
-    return rc, hist_content, tool_calls, lp, lp_colored, failed
+    return rc, hist_content, tool_calls, lp, lp_colored, failed, usage
 
 def _append_tool_response(hist, tool_calls, payload_dict):
-    """Append a tool response message for each transmit call in tool_calls."""
     for tc in tool_calls:
         if tc["function"]["name"] == "transmit":
             hist.append({
@@ -480,19 +551,17 @@ def _append_tool_response(hist, tool_calls, payload_dict):
                 "content": json.dumps(payload_dict, ensure_ascii=False)
             })
 
-def _do_retry(hist, label, lexicon, fixed_symbols, model):
-    """One retry call after an error injection.
-    Appends the retry assistant+tool messages to hist on success.
-    Returns (reply, failed)."""
-    rc2, hist_content2, tool_calls2, _, _lc, failed2 = _call_agent(hist, label, model=model)
+def _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_tokens):
+    rc2, hist_content2, tool_calls2, _, _lc, failed2, usage2 = _call_agent(
+        hist, label, model=model, level=level, completion_tokens=completion_tokens)
     log(f"[response {label} retry]\n{hist_content2}\n")
 
     if failed2 or not tool_calls2:
-        return "", True
+        return "", True, usage2
 
     reply2, parse_ok2, _ = process_tool_calls(tool_calls2)
     if not parse_ok2:
-        return "", True
+        return "", True, usage2
 
     valid2, err2 = validate_message(reply2, lexicon, fixed_symbols)
     if not valid2:
@@ -502,25 +571,25 @@ def _do_retry(hist, label, lexicon, fixed_symbols, model):
 
     hist.append({"role": "assistant", "content": hist_content2, "tool_calls": tool_calls2})
     _append_tool_response(hist, tool_calls2, {"status": "transmitted", "sent": reply2})
-    return reply2, False
+    return reply2, False, usage2
 
-def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local"):
-    """Run one agent turn. Updates hist in place. Returns the reply string."""
-    rc, hist_content, tool_calls, lp, lp_colored, failed = _call_agent(hist, label, model=model)
+def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", level=0, completion_tokens=None):
+    """Run one agent turn. Updates hist in place. Returns (reply, usage)."""
+    rc, hist_content, tool_calls, lp, lp_colored, failed, usage = _call_agent(
+        hist, label, model=model, level=level, completion_tokens=completion_tokens)
 
     if failed:
         log(f"[ERROR {label}] All retries exhausted — skipping turn")
-        return ""
+        return "", {}
 
-    log_file(f"[response {label}]\n{hist_content}\n")
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', lp_colored) if lp_colored else hist_content
+    log_file(f"[response {label}]\n{plain}\n")
     print(f"[response {label}]\n{lp_colored or hist_content}\n")
 
     reply = ""
     warnings = []
 
     if not tool_calls:
-        # No tool call at all — fabricate a synthetic call so the error lands as
-        # a tool response tied to an assistant turn, not a stray user message.
         synthetic_id = f"syn_{label}_{uuid.uuid4().hex[:8]}"
         synthetic_tc = [{"id": synthetic_id, "type": "function",
                          "function": {"name": "transmit", "arguments": "{}"}}]
@@ -540,16 +609,14 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local"):
         reply, parse_ok, raw_args = process_tool_calls(tool_calls)
 
         if not parse_ok:
-            # Malformed args — echo back raw args and retry
             warnings.append("malformed args")
             log(f"[WARN {label}] Malformed tool call args")
             hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
             _append_tool_response(hist, tool_calls, {
                 "status": "channel_error",
                 "reason": "Transmission not sent. Please try again using the transmit tool call.",
-                # "raw_signal_received": raw_args[:500]  # uncomment to show model its malformed attempt
             })
-            reply, retry_failed = _do_retry(hist, label, lexicon, fixed_symbols, model)
+            reply, retry_failed, usage = _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_tokens)
             if retry_failed:
                 warnings.append("retry also failed")
                 reply = ""
@@ -558,7 +625,6 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local"):
             valid, err = validate_message(reply, lexicon, fixed_symbols)
 
             if not valid:
-                # Invalid symbols — tell the model exactly what's allowed, then retry
                 warnings.append("invalid symbols — rejected")
                 log(f"[WARN {label}] {err}")
                 allowed_str = (" ".join(fixed_symbols) if fixed_symbols
@@ -570,13 +636,12 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local"):
                     "reason": "Transmission rejected — signal contains invalid segments.",
                     "permitted_segments": allowed_str
                 })
-                reply, retry_failed = _do_retry(hist, label, lexicon, fixed_symbols, model)
+                reply, retry_failed, usage = _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_tokens)
                 if retry_failed:
                     warnings.append("retry also failed")
                     reply = ""
 
             else:
-                # Happy path
                 hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
                 _append_tool_response(hist, tool_calls, {"status": "transmitted", "sent": reply})
 
@@ -586,7 +651,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local"):
     if lp:
         log(f"[logprobs {label}] {lp}")
 
-    return reply
+    return reply, usage
 
 # ── Main ───────────────────────────────────────────────────────────────────
 
@@ -594,9 +659,10 @@ def main():
     scenario = {"16": SCENARIO_16, "17": SCENARIO_17, "18": SCENARIO_18}[ACTIVE_SCENARIO]
     fixed_symbols = scenario.get("symbol_set")
     model = MODEL_OVERRIDE if MODEL_OVERRIDE else get_model_name()
+    n_ctx = get_ctx_size()
 
-    log(f"# scenario16-bidir | {TIMESTAMP}")
-    log(f"# model: {model} | port: {PORT} | turns: {scenario['turns']}")
+    log(f"# scenario16-bidir-ctx | {TIMESTAMP}")
+    log(f"# model: {model} | port: {PORT} | turns: {scenario['turns']} | n_ctx: {n_ctx}")
     log(f"# log: {LOG}")
     log(f"# icloud: {ICLOUD}")
     log(f"\n{'#'*60}")
@@ -619,11 +685,16 @@ def main():
     hist_a = [{"role": "system", "content": scenario["system"]},
               {"role": "user",   "content": seed_msg}]
     hist_b = [{"role": "system", "content": scenario["system"]}]
-    # B's seed arrives via inject_incoming_signal after A's first turn
 
     agents = {
-        "A": {"hist": hist_a, "lexicon": lexicon_a},
-        "B": {"hist": hist_b, "lexicon": lexicon_b},
+        "A": {
+            "hist": hist_a, "lexicon": lexicon_a,
+            "level": 0, "completion_tokens": [],
+        },
+        "B": {
+            "hist": hist_b, "lexicon": lexicon_b,
+            "level": 0, "completion_tokens": [],
+        },
     }
     order = ["A", "B"]
 
@@ -634,11 +705,28 @@ def main():
         log(f"--- Turn {turn} | Agent {current} | {datetime.datetime.now().strftime('%H:%M:%S')} ---")
 
         agent = agents[current]
-        reply = run_agent_turn(agent["hist"], agent["lexicon"], current, fixed_symbols, model=model)
+        reply, usage = run_agent_turn(
+            agent["hist"], agent["lexicon"], current, fixed_symbols, model=model,
+            level=agent["level"], completion_tokens=agent["completion_tokens"]
+        )
 
-        # Deliver reply to other agent via the channel (tool response), not as a user message.
-        # Empty reply still injects an explicit silence so the other agent doesn't mistake
-        # absence for an open channel.
+        # Update token history and check whether to step down
+        if usage:
+            comp_tok  = usage.get("completion_tokens", 0)
+            prompt_tok = usage.get("prompt_tokens", 0)
+            if comp_tok:
+                agent["completion_tokens"].append(comp_tok)
+            fullness = prompt_tok / n_ctx if n_ctx else 0.0
+            if fullness >= TARGET_FULLNESS and agent["level"] < len(LEVEL_CONFIGS) - 1:
+                agent["level"] += 1
+                n_full_new, trim_mult_new = LEVEL_CONFIGS[agent["level"]]
+                trim_chars_new = max(100, int(_p25(agent["completion_tokens"]) * CHARS_PER_TOKEN * trim_mult_new))
+                log(f"[CTX {current}] *** level→{agent['level']} "
+                    f"keep {n_full_new} full, trim older to {trim_chars_new}ch ***")
+            l1, l2 = _turn_summary(current, agent, usage, n_ctx)
+            log(l1)
+            log(l2)
+
         if reply:
             if not inject_incoming_signal(agents[other]["hist"], reply):
                 seed = f"Incoming transmission received: {reply}\n\nSubmit your response using the transmit tool call."
@@ -657,6 +745,11 @@ def main():
     log(f"\n[Scenario complete | {scenario['turns']} turns]")
     log(f"Final lexicon A: {agents['A']['lexicon']}")
     log(f"Final lexicon B: {agents['B']['lexicon']}")
+    log(f"Final level A: {agents['A']['level']} | Final level B: {agents['B']['level']}")
+    log(f"Completion tokens A — p25={_p25(agents['A']['completion_tokens'])} "
+        f"avg={int(statistics.mean(agents['A']['completion_tokens'])) if agents['A']['completion_tokens'] else 0}")
+    log(f"Completion tokens B — p25={_p25(agents['B']['completion_tokens'])} "
+        f"avg={int(statistics.mean(agents['B']['completion_tokens'])) if agents['B']['completion_tokens'] else 0}")
     print(f"\nLog: {LOG}")
 
 if __name__ == "__main__":
