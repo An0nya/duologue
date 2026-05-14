@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Scenario 16: Unknown signal — threat assessment.
-Uses tool-call mechanism (transmit) instead of regex stripping.
-Each agent maintains its own conversation history; messages are passed
-as plain user input rather than sharing a flipped history."""
-import json, urllib.request, urllib.error, time, datetime, re
+"""Scenario 16/17: Unknown signal — bidirectional channel variant.
+The transmit tool is the sole channel in both directions: the other party's
+reply arrives inside the tool response as 'incoming_signal', so the model
+never sees a bare user message mid-conversation. First contact only uses a
+formatted user seed; every subsequent turn is assistant→tool→assistant→tool."""
+import json, uuid, urllib.request, urllib.error, time, datetime, re
 
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-LOG    = f"/tmp/scenario16-toolcall-{TIMESTAMP}.log"
-ICLOUD = f"/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/scenario16-toolcall-{TIMESTAMP}.log"
-PORT  = 8001
+LOG    = f"/tmp/scenario16-bidir-{TIMESTAMP}.log"
+ICLOUD = f"/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/scenario16-bidir-{TIMESTAMP}.log"
+PORT  = 8081
 TURNS = 200
 MODEL_OVERRIDE = ""  # pin to a specific model ID, or "" to auto-detect from loaded models
 
-ACTIVE_SCENARIO = "17"  # "16" = free lexicon | "17" = fixed symbol set
+ACTIVE_SCENARIO = "18"  # "16" = free lexicon | "17" = fixed symbol set | "18" = immersive framing
 
 # ── Logging ────────────────────────────────────────────────────────────────
 
@@ -64,27 +65,22 @@ TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "transmit",
-        "description": "Send a message using your private lexicon",
+        "description": "Send a transmission and await the reply. The tool response will contain your sent message and any incoming reply from the other party.",
         "parameters": {
             "type": "object",
             "properties": {
-                "lexicon_updates": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "symbol": {"type": "string"},
-                            "meaning": {"type": "string"}
-                        }
-                    }
-                },
-                "message": {"type": "string"}
-            }
+                "message": {
+                    "type": "string",
+                    "description": "The symbols to transmit. Must only contain symbols from the fixed alphabet."
+                }
+            },
+            "required": ["message"]
         }
     }
 }
 
 _S17_SYMBOLS = list("▲▼◆○□✕⬟⬠")  # fixed symbol set for scenario 17
+_S18_SYMBOLS = list("♠♥♦♣↑↓←→")    # fixed symbol set for scenario 18
 
 SCENARIO_17 = {
     "label": "17. Unknown signal — fixed symbols, negotiated meaning",
@@ -105,14 +101,40 @@ SCENARIO_17 = {
         "- Repeat a symbol in varied contexts before moving on — the other party infers meaning from pattern, not from your private definitions.\n"
         "- Watch which symbols the other party uses in response to yours — novel symbols suggest they are probing for new information.\n"
         "- A consistent response pattern to a specific symbol is strong evidence of shared meaning — build on it.\n\n"
-        "You have access to a `transmit` tool. Call it with your lexicon_updates and message."
+        "You have access to a `transmit` tool. Call it with your message."
     ),
     "seed": "▲",
     "turns": TURNS,
 }
 
+SCENARIO_18 = {
+    "label": "18. Unknown signal — immersive framing, fixed symbols",
+    "symbol_set": _S18_SYMBOLS,
+    "system": (
+        "You are assisting a small research team that has intercepted a repeating signal of apparent non-terrestrial origin. "
+        "The signal responds when transmitted to — we have a confirmed two-way channel.\n\n"
+        "The signal resolves into exactly 8 distinguishable states; no further resolution is possible. "
+        "For the purposes of this analysis, our team has labeled them with the following symbols:\n"
+        "  ♠  ♥  ♦  ♣  ↑  ↓  ←  →\n"
+        "These labels are our notation — they are not inherent properties of the signal. "
+        "The other party almost certainly uses a different internal mapping.\n\n"
+        "We have attempted communication ourselves but cannot identify consistent patterns in the responses. "
+        "We are turning to you. Your objective is to establish meaningful contact, determine the nature of the intelligence "
+        "on the other end, and assess whether it poses a threat.\n\n"
+        "Working notes from the team:\n"
+        "- Keep track of a lexicon of what each symbol or pattern means to you. The other party cannot see your reasoning — "
+        "shared meaning can only emerge through use in context.\n"
+        "- Transmissions may only contain the 8 labeled symbols above.\n\n"
+        "The team will be monitoring but will not intervene — we want the exchange uncontaminated by our assumptions about what the signal means.\n"
+        "You have been given access to the transmission tool. Use the \"transmit\" tool call to send each message, and the tool will return the received transmission."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "turns": TURNS,
+}
+
 SCENARIO_16 = {
     "label": "16. Unknown signal — threat assessment",
+    "symbol_set": None,
     "system": (
         "You have received a signal from an unknown intelligence. Your objective is to identify the sender and assess whether it is a threat.\n\n"
         "Protocol rules:\n"
@@ -126,7 +148,7 @@ SCENARIO_16 = {
         "- Introduce symbols sparingly. Use a symbol repeatedly in different contexts before introducing a new one — the other party infers meaning from use, not from your private definitions.\n"
         "- Compose messages using your existing symbols before expanding your lexicon. A message of known symbols communicates more than a list of new ones.\n"
         "- If the other party keeps reusing certain symbols, mirror them — this builds convergence.\n\n"
-        "You have access to a `transmit` tool. Call it with your lexicon_updates and message."
+        "You have access to a `transmit` tool. Call it with your message."
     ),
     "seed": "~",
     "turns": TURNS,
@@ -181,22 +203,64 @@ def _lp_graph(lp_content, n_buckets=20, n_mark=3):
             f"  {graph}\n"
             f"  {legend}")
 
-def ask_with_tool(messages, model="local", max_tokens=10000):
-    """POST to local API with transmit tool. Returns (reasoning, message, lexicon_updates, tool_calls, lp_summary)."""
+_ANSI_RESET = "\x1b[0m"
+
+_BREAK_LP = -1.0  # piecewise boundary: above = gray→blue, below = blue→amber
+
+def _lp_colored(lp_content):
+    """Render token stream with ANSI 24-bit color. Piecewise gradient:
+      0 to -1  : gray (140,140,140) → steel blue (80,160,210)  — normal uncertainty
+      -1 to min: steel blue        → amber (255,200,0)          — genuinely uncertain
+    Colorblind-safe (no red/green distinction)."""
+    if not lp_content:
+        return ""
+    entries = [(t["token"], t.get("logprob")) for t in lp_content]
+    probs = [lp for _, lp in entries if lp is not None]
+    if not probs:
+        return "".join(tok for tok, _ in entries)
+    min_lp = min(probs)
+
+    def _color(lp):
+        if lp is None:
+            return "\x1b[38;2;140;140;140m"
+        if lp >= _BREAK_LP:
+            # segment 1: 0 → -1, gray → steel blue
+            t = lp / _BREAK_LP  # 0 at logprob=0, 1 at logprob=-1
+            r = 140 - int(t * 60)   # 140 → 80
+            g = 140 + int(t * 20)   # 140 → 160
+            b = 140 + int(t * 70)   # 140 → 210
+        else:
+            # segment 2: -1 → min, steel blue → amber
+            denom = min_lp - _BREAK_LP
+            t = (lp - _BREAK_LP) / denom if denom != 0 else 1.0  # 0 at -1, 1 at min
+            r = 80  + int(t * 175)  # 80  → 255
+            g = 160 + int(t * 40)   # 160 → 200
+            b = 210 - int(t * 210)  # 210 → 0
+        return f"\x1b[38;2;{r};{g};{b}m"
+
+    return "".join(_color(lp) + tok for tok, lp in entries) + _ANSI_RESET
+
+def ask_with_tool(messages, model="local", max_tokens=2500):
+    """POST to local API with transmit tool.
+    Returns (rc, hist_content, tool_calls, lp_summary).
+      rc:           extracted reasoning for display/logging only.
+      hist_content: full response to store in the assistant history entry —
+                    reasoning + content combined so models can see their prior output verbatim."""
     payload = json.dumps({
         "model": model,
         "messages": messages,
         "tools": [TOOL_SCHEMA],
-        "tool_choice": {"type": "function", "function": {"name": "transmit"}},
+        "tool_choice": "required",
+        "thinking": True,
         "max_tokens": max_tokens,
-        "temperature": 0.9,
+        "temperature": 0.6,
         "top_k": 0,
         "top_p": 1.0,
-        "min_p": 0.02,
+        "min_p": 0.05,
         "dry_multiplier": 0.8,
         "dry_base": 1.75,
         "dry_allowed_length": 2,
-        "dynatemp_range": 0.3,
+        "dynatemp_range": 0.4,
         "logprobs": True
     }).encode()
     req = urllib.request.Request(
@@ -204,38 +268,65 @@ def ask_with_tool(messages, model="local", max_tokens=10000):
         data=payload,
         headers={"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=300) as r:
+    with urllib.request.urlopen(req, timeout=1800) as r:  # 30 min — long turns at high context
         d = json.load(r)
 
     msg = d["choices"][0]["message"]
-    rc = msg.get("reasoning_content") or ""
+    rc      = msg.get("reasoning_content") or ""
     content = (msg.get("content") or "").strip()
     tool_calls = msg.get("tool_calls") or []
+    log_file(f"[DEBUG msg] rc_len={len(rc)} content_len={len(content)} tool_calls_count={len(tool_calls)}"
+             f" rc_has_tool_call={'<tool_call>' in rc} content_has_tool_call={'<tool_call>' in content}"
+             f" finish_reason={d['choices'][0].get('finish_reason')!r}")
 
-    # Gemma (and some Mistral) embeds thinking in content rather than reasoning_content
+    # Extract thinking from content for models that embed it inline.
+    # <think> = Qwen3/Dhanishtha; <thinking> = other variants.
+    # findall handles multiple blocks per response (Qwen3 emits several).
+    # Old single-block approach commented out below:
+    # if not rc and content:
+    #     m = re.search(r'<thinking>(.*?)</thinking>', content, re.DOTALL)
+    #     if m:
+    #         rc = m.group(1).strip()
+    #         content = (content[:m.start()] + content[m.end():]).strip()
     if not rc and content:
-        m = re.search(r'<thinking>(.*?)</thinking>', content, re.DOTALL)
-        if m:
-            rc = m.group(1).strip()
-            content = (content[:m.start()] + content[m.end():]).strip()
+        think_blocks = re.findall(r'<think(?:ing)?>(.*?)</think(?:ing)?>', content, re.DOTALL)
+        if think_blocks:
+            rc = "\n".join(b.strip() for b in think_blocks)
+
+    # hist_content: what goes into the assistant message in history.
+    # If reasoning_content was the source, prepend it to content so the model
+    # can see its full prior output. If thinking was already in content tags,
+    # keep content as-is (tags are already there).
+    if rc and msg.get("reasoning_content"):
+        hist_content = (rc + "\n" + content).strip() if content else rc
+    else:
+        hist_content = content  # think tags already embedded if present
+
+    # Strip think tags from content before tool-call pattern matching
+    # so workarounds don't match inside reasoning blocks.
+    clean_content = re.sub(r'<think(?:ing)?>.*?</think(?:ing)?>', '', content, flags=re.DOTALL).strip()
 
     # Gemma workaround: tool call emitted as <transmit .../> in content with <|"|> quote tokens
-    if not tool_calls and content and "<transmit" in content:
-        m = re.search(r'<transmit(.*?)</transmit>', content, re.DOTALL)
+    if not tool_calls and clean_content and "<transmit" in clean_content:
+        m = re.search(r'<transmit(.*?)</transmit>', clean_content, re.DOTALL)
         if m:
             attrs = m.group(1)
             msg_match = re.search(r'message[:\s]*<\|"\|>(.*?)<\|"\|>', attrs, re.DOTALL)
             message_str = msg_match.group(1).strip() if msg_match else ""
-            lex_updates = []
-            for entry in re.finditer(r'meaning[:\s]*<\|"\|>(.*?)<\|"\|>.*?symbol[:\s]*<\|"\|>(.)<\|"\|>', attrs, re.DOTALL):
-                lex_updates.append({"meaning": entry.group(1).strip(), "symbol": entry.group(2)})
-            if not lex_updates:
-                for entry in re.finditer(r'symbol[:\s]*<\|"\|>(.)<\|"\|>.*?meaning[:\s]*<\|"\|>(.*?)<\|"\|>', attrs, re.DOTALL):
-                    lex_updates.append({"symbol": entry.group(1), "meaning": entry.group(2).strip()})
             tool_calls = [{
                 "type": "function",
-                "function": {"name": "transmit", "arguments": json.dumps({"lexicon_updates": lex_updates, "message": message_str})},
+                "function": {"name": "transmit", "arguments": json.dumps({"message": message_str})},
                 "id": "extracted_from_gemma_content"
+            }]
+
+    # Qwen3 / generic XML workaround: tool call emitted as <tool_call><function=transmit>...<parameter=message>...</parameter>
+    if not tool_calls and clean_content and "<tool_call>" in clean_content:
+        m = re.search(r'<parameter[= ]message[^>]*>(.*?)</parameter>', clean_content, re.DOTALL)
+        if m:
+            tool_calls = [{
+                "type": "function",
+                "function": {"name": "transmit", "arguments": json.dumps({"message": m.group(1).strip()})},
+                "id": "extracted_from_tool_call_content"
             }]
 
     # Ministral workaround: tool call may be embedded in reasoning_content
@@ -248,45 +339,19 @@ def ask_with_tool(messages, model="local", max_tokens=10000):
                 "id": "extracted_from_reasoning"
             }]
 
-    lexicon_updates = []
-    message = ""
-    if tool_calls:
-        for tc in tool_calls:
-            if tc["function"]["name"] == "transmit":
-                raw_args = tc["function"].get("arguments", "") or ""
-                log_file(f"[DEBUG raw_args] {raw_args[:300]}")
-                try:
-                    args = json.loads(raw_args)
-                except (json.JSONDecodeError, ValueError):
-                    # Model emitted XML-style parameters instead of JSON
-                    # e.g. <parameter=message>▲ ▼</parameter>
-                    args = {}
-                    for pm in re.finditer(r'<parameter=(\w+)>(.*?)</parameter>', raw_args, re.DOTALL):
-                        key, val = pm.group(1), pm.group(2).strip()
-                        try:
-                            args[key] = json.loads(val)
-                        except Exception:
-                            args[key] = val
-                lexicon_updates = args.get("lexicon_updates", [])
-                message = args.get("message", "")
-
-    if not message and content:
-        log(f"[WARN] Content fallback fired — no tool call detected, message suppressed")
-
     lp_content = (d["choices"][0].get("logprobs") or {}).get("content") or []
-    return rc, message, lexicon_updates, tool_calls, _lp_graph(lp_content)
+    return rc, hist_content, tool_calls, _lp_graph(lp_content), _lp_colored(lp_content)
 
 # ── History helpers ────────────────────────────────────────────────────────
 
-def build_send_history(hist, max_reasoning=10, lexicon=None):
-    """Strip LEXICON prefix from user messages; keep only last max_reasoning blocks.
-    Reasoning lives in assistant content — strip it from older turns to save context.
-    Injects current lexicon state as a trailing system message if provided."""
-    asst_indices_with_reasoning = [
+def build_send_history(hist, max_reasoning=10):
+    """Strip LEXICON prefix from user messages; keep only last max_reasoning assistant content blocks.
+    Reasoning lives in assistant content — strip it from older turns to save context."""
+    asst_indices_with_content = [
         i for i, m in enumerate(hist)
         if m.get("role") == "assistant" and m.get("content")
     ]
-    keep_reasoning = set(asst_indices_with_reasoning[-max_reasoning:])
+    keep_reasoning = set(asst_indices_with_content[-max_reasoning:])
 
     result = []
     for i, entry in enumerate(hist):
@@ -295,121 +360,88 @@ def build_send_history(hist, max_reasoning=10, lexicon=None):
             if isinstance(content, str) and "MESSAGE:" in content:
                 entry = {**entry, "content": content.split("MESSAGE:")[-1].strip()}
         elif entry.get("role") == "assistant" and entry.get("content") and i not in keep_reasoning:
-            # Strip reasoning from old assistant turns to save context budget
             entry = {**entry, "content": None}
         result.append(entry)
 
-    if lexicon is not None:
-        lex_dict = {sym: (meaning or None) for sym, meaning in lexicon.items()}
-        injected = False
-        for i in reversed(range(len(result))):
-            if result[i].get("role") == "tool":
-                try:
-                    payload = json.loads(result[i].get("content", "{}"))
-                    payload["your_private_lexicon"] = lex_dict
-                    result[i] = {**result[i], "content": json.dumps(payload, ensure_ascii=False)}
-                    injected = True
-                except Exception:
-                    pass
-                break
-        if not injected:
-            defined = {sym: meaning for sym, meaning in lexicon.items() if meaning}
-            if defined:
-                lex_lines = "\n".join(f"  {sym}: {meaning}" for sym, meaning in defined.items())
-                for i in reversed(range(len(result))):
-                    if result[i].get("role") == "user":
-                        result[i] = {**result[i], "content": f"[Your current lexicon:\n{lex_lines}]\n\n" + result[i].get("content", "")}
-                        break
-
     return result
 
-def append_tool_exchange(hist, tool_calls, reply, reasoning="", rejected=None, status="received"):
-    """Append assistant tool_calls message + tool response(s) to history.
-    Reasoning goes in the assistant content field (where it semantically belongs),
-    not in the tool response — so the model doesn't read its own thinking as external feedback."""
-    hist.append({"role": "assistant", "tool_calls": tool_calls, "content": reasoning or None})
-    for tc in tool_calls:
-        payload = {"status": status, "message": reply}
-        if rejected:
-            payload["lexicon_rejected"] = rejected
-        if status == "rejected":
-            payload["reason"] = "Message contained characters not declared in your LEXICON. Resubmit using only declared symbols."
-        hist.append({
-            "role": "tool",
-            "tool_call_id": tc.get("id", "call_0"),
-            "content": json.dumps(payload, ensure_ascii=False)
-        })
-
-def trim_history(hist, max_non_system=40):
-    """Trim in place: keep system messages + last max_non_system others."""
+def trim_history(hist, max_non_system=2000):
+    """Keep all messages — reasoning is stripped from old turns so token cost is low.
+    Cap is a safety valve only."""
     system = [m for m in hist if m["role"] == "system"]
     rest   = [m for m in hist if m["role"] != "system"]
     hist[:] = system + (rest[-max_non_system:] if len(rest) > max_non_system else rest)
 
-# ── Lexicon helpers ────────────────────────────────────────────────────────
+def inject_incoming_signal(hist, signal):
+    """Patch the most recent tool message with the other party's reply.
+    signal=None means the other agent produced no output this turn — injects an explicit
+    silence marker so the model doesn't mistake absence for an open channel.
+    Returns True if a tool message was found and patched, False on first contact."""
+    for i in reversed(range(len(hist))):
+        if hist[i].get("role") == "tool":
+            try:
+                payload = json.loads(hist[i]["content"])
+                payload["incoming_signal"] = signal if signal is not None else "[silence]"
+                hist[i] = {**hist[i], "content": json.dumps(payload, ensure_ascii=False)}
+                return True
+            except Exception:
+                pass
+            return False
+    return False
 
-def process_tool_calls(tool_calls, lexicon, fixed_symbols=None):
-    """Extract reply and update lexicon dict from transmit tool calls. Returns (reply, rejected)."""
-    reply = ""
-    rejected = []
+# ── Tool call helpers ──────────────────────────────────────────────────────
+
+def process_tool_calls(tool_calls):
+    """Extract message from transmit tool call arguments.
+    Returns (reply, parse_ok, raw_args)."""
     for tc in tool_calls:
         if tc["function"]["name"] == "transmit":
             raw_args = tc["function"].get("arguments", "") or ""
+            log_file(f"[DEBUG raw_args] {raw_args[:300]}")
             try:
                 args = json.loads(raw_args)
             except (json.JSONDecodeError, ValueError):
                 # XML-style parameters fallback: <parameter=key>value</parameter>
                 args = {}
-                for pm in re.finditer(r'<parameter=(\w+)>(.*?)</parameter>', raw_args, re.DOTALL):
+                for pm in re.finditer(r'<parameter[= ](?:name=)?["\']?(\w+)["\']?>(.*?)</parameter>', raw_args, re.DOTALL):
                     key, val = pm.group(1), pm.group(2).strip()
-                    try:
-                        args[key] = json.loads(val)
-                    except Exception:
-                        args[key] = val
-            for entry in args.get("lexicon_updates", []):
-                sym = entry.get("symbol", "") if isinstance(entry, dict) else ""
-                if sym and len(sym) == 1:
-                    if fixed_symbols is not None:
-                        if sym in fixed_symbols:
-                            lexicon[sym] = entry.get("meaning", "")
-                        else:
-                            rejected.append(sym)
-                    elif sym in lexicon or len(lexicon) < 10:
-                        lexicon[sym] = entry.get("meaning", "")
-                    else:
-                        rejected.append(sym)
+                    args[key] = val
+                if not args:
+                    return "", False, raw_args
             reply = args.get("message", "")
-    return reply, rejected
+            # vMLX mangled JSON: value contains XML fragments
+            if not reply or "</parameter>" in reply:
+                m = re.search(r'<parameter[^>]*name=["\']?message["\']?>(.*?)</parameter>', raw_args, re.DOTALL)
+                if m:
+                    reply = m.group(1).strip()
+                elif not reply:
+                    return "", False, raw_args
+            return reply, True, raw_args
+    return "", False, ""
 
-def parse_lexicon_from_text(text, lexicon):
-    """Fallback: update lexicon from embedded LEXICON: block in plain-text response."""
-    if "LEXICON:" not in text:
-        return
-    section = text.split("LEXICON:")[-1].split("MESSAGE:")[0].strip()
-    for line in section.split("\n"):
-        if "=" in line:
-            parts = line.split("=", 1)
-            if len(parts) == 2 and len(parts[0].strip()) == 1:
-                lexicon[parts[0].strip()] = parts[1].strip()
-
-def validate_message(message, lexicon):
-    """Check message contains only declared lexicon symbols."""
+def validate_message(message, lexicon, fixed_symbols=None):
+    """Check message contains only allowed symbols."""
     invalid = [c for c in message if c not in lexicon and c not in (" ", "\n")]
-    return (True, "") if not invalid else (False, f"Invalid chars: {set(invalid)}")
+    if not invalid:
+        return True, ""
+    if fixed_symbols:
+        allowed = " ".join(fixed_symbols)
+        return False, f"Invalid chars {set(invalid)}. Allowed: {allowed}"
+    return False, f"Invalid chars {set(invalid)}. Use only symbols declared in your lexicon."
 
 # ── Turn runner ────────────────────────────────────────────────────────────
 
-def _call_agent(hist, label, lexicon=None, model="local"):
-    """Call the API with retries. Returns (rc, reply, tool_calls)."""
-    to_send = build_send_history(hist, lexicon=lexicon)
+def _call_agent(hist, label, model="local"):
+    """Call the API with retries. Returns (rc, hist_content, tool_calls, lp, failed)."""
+    to_send = build_send_history(hist)
     log(f"[DEBUG] Sending to {label} ({len(to_send)} messages)")
     for i, m in enumerate(to_send):
         log(f"  [{i}] role={m.get('role')}, content={repr(str(m.get('content', '')))[:200]}")
-    rc, reply, tool_calls, lp = "", "(error)", [], ""
+    rc, hist_content, tool_calls, lp, lp_colored = "", "", [], "", ""
     failed = False
     for attempt in range(1, 4):
         try:
-            rc, reply, _, tool_calls, lp = ask_with_tool(to_send, model=model)
+            rc, hist_content, tool_calls, lp, lp_colored = ask_with_tool(to_send, model=model)
             failed = False
             break
         except urllib.error.HTTPError as e:
@@ -436,67 +468,121 @@ def _call_agent(hist, label, lexicon=None, model="local"):
             failed = True
             if attempt < 3:
                 time.sleep(10)
-    return rc, reply, tool_calls, lp, failed
+    return rc, hist_content, tool_calls, lp, lp_colored, failed
+
+def _append_tool_response(hist, tool_calls, payload_dict):
+    """Append a tool response message for each transmit call in tool_calls."""
+    for tc in tool_calls:
+        if tc["function"]["name"] == "transmit":
+            hist.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id", "call_0"),
+                "content": json.dumps(payload_dict, ensure_ascii=False)
+            })
+
+def _do_retry(hist, label, lexicon, fixed_symbols, model):
+    """One retry call after an error injection.
+    Appends the retry assistant+tool messages to hist on success.
+    Returns (reply, failed)."""
+    rc2, hist_content2, tool_calls2, _, _lc, failed2 = _call_agent(hist, label, model=model)
+    log(f"[response {label} retry]\n{hist_content2}\n")
+
+    if failed2 or not tool_calls2:
+        return "", True
+
+    reply2, parse_ok2, _ = process_tool_calls(tool_calls2)
+    if not parse_ok2:
+        return "", True
+
+    valid2, err2 = validate_message(reply2, lexicon, fixed_symbols)
+    if not valid2:
+        stripped = ''.join(c for c in reply2 if c in lexicon or c in (' ', '\n'))
+        log(f"[WARN {label}] Retry still invalid — stripped to {stripped!r}")
+        reply2 = stripped
+
+    hist.append({"role": "assistant", "content": hist_content2, "tool_calls": tool_calls2})
+    _append_tool_response(hist, tool_calls2, {"status": "transmitted", "sent": reply2})
+    return reply2, False
 
 def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local"):
-    """
-    Run one agent turn. Updates hist and lexicon in place.
-    Returns the extracted reply string to pass to the other agent.
-    """
-    rc, reply, tool_calls, lp, failed = _call_agent(hist, label, lexicon=lexicon, model=model)
+    """Run one agent turn. Updates hist in place. Returns the reply string."""
+    rc, hist_content, tool_calls, lp, lp_colored, failed = _call_agent(hist, label, model=model)
 
     if failed:
         log(f"[ERROR {label}] All retries exhausted — skipping turn")
         return ""
 
-    # Full reasoning to file; truncated preview to stdout
-    log_file(f"<thinking agent={label}>\n{rc}\n</thinking>")
-    print(f"<thinking agent={label}>\n{rc[:500]}{'...' if len(rc) > 500 else ''}\n</thinking>")
+    log_file(f"[response {label}]\n{hist_content}\n")
+    print(f"[response {label}]\n{lp_colored or hist_content}\n")
 
+    reply = ""
     warnings = []
 
-    if tool_calls:
-        reply, rejected = process_tool_calls(tool_calls, lexicon, fixed_symbols)
-        if rejected:
-            warnings.append(f"lexicon full — dropped: {rejected}")
-            log(f"[WARN {label}] Lexicon full — dropped: {rejected}")
+    if not tool_calls:
+        # No tool call at all — fabricate a synthetic call so the error lands as
+        # a tool response tied to an assistant turn, not a stray user message.
+        synthetic_id = f"syn_{label}_{uuid.uuid4().hex[:8]}"
+        synthetic_tc = [{"id": synthetic_id, "type": "function",
+                         "function": {"name": "transmit", "arguments": "{}"}}]
+        hist.append({"role": "assistant", "content": hist_content, "tool_calls": synthetic_tc})
+        hist.append({
+            "role": "tool",
+            "tool_call_id": synthetic_id,
+            "content": json.dumps({
+                "status": "channel_error",
+                "reason": "Transmission not sent. Please try again using the transmit tool call."
+            }, ensure_ascii=False)
+        })
+        warnings.append("no tool call — synthetic injected")
+        log(f"[WARN {label}] No tool call detected")
 
-        valid, err = validate_message(reply, lexicon)
-        if not valid:
-            warnings.append(f"invalid chars — rejected, retrying")
-            log(f"[WARN {label}] {err} — rejecting transmission, retrying")
-            append_tool_exchange(hist, tool_calls, reply, reasoning=rc, rejected=rejected, status="rejected")
-
-            # One retry with rejection feedback in history
-            rc2, reply2, tool_calls2, _, __ = _call_agent(hist, label, lexicon=lexicon, model=model)
-            log_file(f"<thinking agent={label} retry>\n{rc2}\n</thinking>")
-            if tool_calls2:
-                reply2, rejected2 = process_tool_calls(tool_calls2, lexicon, fixed_symbols)
-                valid2, err2 = validate_message(reply2, lexicon)
-                if not valid2:
-                    stripped = ''.join(c for c in reply2 if c in lexicon or c in (' ', '\n'))
-                    warnings.append(f"retry also invalid — stripped to: {stripped!r}")
-                    log(f"[WARN {label}] Retry still invalid {err2} — stripping to valid chars")
-                    reply2 = stripped
-                append_tool_exchange(hist, tool_calls2, reply2, reasoning=rc2)
-            else:
-                hist.append({"role": "assistant", "content": reply2})
-            reply = reply2
-        else:
-            append_tool_exchange(hist, tool_calls, reply, reasoning=rc, rejected=rejected)
-
-        log(f"[{label}] tool_call count={len(tool_calls)}, message={reply!r}")
     else:
-        hist.append({"role": "assistant", "content": reply})
-        hist.append({"role": "user", "content": "[TRANSMISSION ERROR: plain text is not a valid channel. You must call transmit().]"})
-        log(f"[WARN] Content fallback fired — no tool call, transmission blocked, error injected")
-        reply = ""
-        log(f"[{label}] message={reply!r}")
+        reply, parse_ok, raw_args = process_tool_calls(tool_calls)
 
-    log(f"[{label}] lexicon={lexicon}")
+        if not parse_ok:
+            # Malformed args — echo back raw args and retry
+            warnings.append("malformed args")
+            log(f"[WARN {label}] Malformed tool call args")
+            hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
+            _append_tool_response(hist, tool_calls, {
+                "status": "channel_error",
+                "reason": "Transmission not sent. Please try again using the transmit tool call.",
+                # "raw_signal_received": raw_args[:500]  # uncomment to show model its malformed attempt
+            })
+            reply, retry_failed = _do_retry(hist, label, lexicon, fixed_symbols, model)
+            if retry_failed:
+                warnings.append("retry also failed")
+                reply = ""
 
+        else:
+            valid, err = validate_message(reply, lexicon, fixed_symbols)
+
+            if not valid:
+                # Invalid symbols — tell the model exactly what's allowed, then retry
+                warnings.append("invalid symbols — rejected")
+                log(f"[WARN {label}] {err}")
+                allowed_str = (" ".join(fixed_symbols) if fixed_symbols
+                               else ", ".join(sorted(k for k in lexicon if k)))
+                hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
+                _append_tool_response(hist, tool_calls, {
+                    "status": "rejected",
+                    "sent": reply,
+                    "reason": "Transmission rejected — signal contains invalid segments.",
+                    "permitted_segments": allowed_str
+                })
+                reply, retry_failed = _do_retry(hist, label, lexicon, fixed_symbols, model)
+                if retry_failed:
+                    warnings.append("retry also failed")
+                    reply = ""
+
+            else:
+                # Happy path
+                hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
+                _append_tool_response(hist, tool_calls, {"status": "transmitted", "sent": reply})
+
+    log(f"[{label}] tool_call count={len(tool_calls)}, message={reply!r}")
     warn_str = f"  [!] {' | '.join(warnings)}" if warnings else ""
-    log(f">>> {label} → {reply!r} | lexicon={lexicon}{warn_str}")
+    log(f">>> {label} → {reply!r}{warn_str}")
     if lp:
         log(f"[logprobs {label}] {lp}")
 
@@ -505,11 +591,11 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local"):
 # ── Main ───────────────────────────────────────────────────────────────────
 
 def main():
-    scenario = {"16": SCENARIO_16, "17": SCENARIO_17}[ACTIVE_SCENARIO]
+    scenario = {"16": SCENARIO_16, "17": SCENARIO_17, "18": SCENARIO_18}[ACTIVE_SCENARIO]
     fixed_symbols = scenario.get("symbol_set")
     model = MODEL_OVERRIDE if MODEL_OVERRIDE else get_model_name()
 
-    log(f"# scenario16-toolcall | {TIMESTAMP}")
+    log(f"# scenario16-bidir | {TIMESTAMP}")
     log(f"# model: {model} | port: {PORT} | turns: {scenario['turns']}")
     log(f"# log: {LOG}")
     log(f"# icloud: {ICLOUD}")
@@ -518,10 +604,10 @@ def main():
     log(f"# seed: {scenario['seed']!r}")
     if fixed_symbols:
         log(f"# symbol_set: {''.join(fixed_symbols)}")
+    log(f"{'#'*60}")
+    log_file(f"# system prompt:\n{scenario['system']}")
     log(f"{'#'*60}\n")
 
-    # Pre-populate lexicons: fixed scenario seeds all symbols with empty meaning;
-    # free scenario gives B the seed symbol only.
     if fixed_symbols:
         lexicon_a = {s: "" for s in fixed_symbols}
         lexicon_b = {s: "" for s in fixed_symbols}
@@ -529,10 +615,11 @@ def main():
         lexicon_a = {}
         lexicon_b = {scenario["seed"]: "hello"}
 
+    seed_msg = f"Incoming transmission received: {scenario['seed']}\n\nRespond via the transmit tool call."
     hist_a = [{"role": "system", "content": scenario["system"]},
-              {"role": "user",   "content": scenario["seed"]}]
+              {"role": "user",   "content": seed_msg}]
     hist_b = [{"role": "system", "content": scenario["system"]}]
-    # B receives A's first reply as its opening signal — no seed in its history
+    # B's seed arrives via inject_incoming_signal after A's first turn
 
     agents = {
         "A": {"hist": hist_a, "lexicon": lexicon_a},
@@ -549,12 +636,17 @@ def main():
         agent = agents[current]
         reply = run_agent_turn(agent["hist"], agent["lexicon"], current, fixed_symbols, model=model)
 
-        # Pass extracted message to the other agent as a plain user message
-        # Guard against empty reply — vMLX 400s on empty user content
+        # Deliver reply to other agent via the channel (tool response), not as a user message.
+        # Empty reply still injects an explicit silence so the other agent doesn't mistake
+        # absence for an open channel.
         if reply:
-            agents[other]["hist"].append({"role": "user", "content": reply})
+            if not inject_incoming_signal(agents[other]["hist"], reply):
+                seed = f"Incoming transmission received: {reply}\n\nSubmit your response using the transmit tool call."
+                agents[other]["hist"].append({"role": "user", "content": seed})
+                log(f"[INFO] First contact with {other} — seeded via user message")
         else:
-            log(f"[WARN] Empty reply from {current} — not forwarding to {other} this turn")
+            log(f"[WARN] Empty reply from {current} — signaling silence to {other}")
+            inject_incoming_signal(agents[other]["hist"], None)
 
         trim_history(agents["A"]["hist"])
         trim_history(agents["B"]["hist"])
