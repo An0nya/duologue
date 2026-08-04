@@ -108,6 +108,11 @@ if "--timing-channel" in ARGV_FLAGS:
     D.TIMING_CHANNEL = True    # report partner reasoning length as round-trip latency
 if "--state-block" in ARGV_FLAGS:
     D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
+if "--no-logprobs" in ARGV_FLAGS:
+    D.USE_LOGPROBS = False
+if "--provider" in ARGV_FLAGS:
+    D.PROVIDER_ORDER = [x.strip() for x in str(ARGV_FLAGS["--provider"]).split(",")]
+    D.PROVIDER_ALLOW_FALLBACKS = False      # hard pin: fail rather than reroute
 if "--done-opt-out" in ARGV_FLAGS:
     D.DONE_OPT_OUT = True      # legal silence instead of a forced junk transmission
 if "--simultaneous" in ARGV_FLAGS:

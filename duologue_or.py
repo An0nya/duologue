@@ -75,6 +75,15 @@ RESUME_FROM = None     # path to a .state.json to continue from
 # For a hard guarantee use provider.max_price — it 404s ("No endpoints found that
 # satisfy the max price") rather than routing you somewhere expensive. Fails loud.
 PROVIDER_SORT = "price"
+# ⭐ Real pinning. `sort` alone is a PREFERENCE — it picked Cerebras at 5.7x on gpt-oss.
+# `order` + allow_fallbacks=False is a hard constraint, and max_price 404s loudly rather
+# than routing somewhere expensive. ⚠️ Pin by TAG, not provider_name: gpt-5.6-luna has
+# THREE "OpenAI" endpoints (openai / openai/flex / openai/priority) spanning 4x in price,
+# and Azure at 20x the cheapest. provider_name cannot tell them apart.
+PROVIDER_ORDER = None            # provider SLUGS for `only`, e.g. ["deepinfra"]
+PROVIDER_ALLOW_FALLBACKS = True  # False = fail rather than silently reroute
+PROVIDER_MAX_PRICE = None        # ⚠️ units are NOT $/M as documented — rejected everything
+USE_LOGPROBS = True              # off for endpoints that 400 on it (gpt-5.6-luna)
 # Force `tool_choice` on the RETRY path only (never the first attempt — whether a model
 # spontaneously calls the tool is the behaviour we're measuring). ⚠️ Verify per model with
 # probe_tool_choice.py first: a provider that ignores tool_choice returns prose, which is
@@ -577,9 +586,23 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
         body["reasoning"] = ({"effort": REASONING_EFFORT} if REASONING_EFFORT
                              else {"max_tokens": REASONING_MAX})
         body["include_reasoning"] = True
-        body["provider"] = {"sort": PROVIDER_SORT}
-        body["logprobs"] = True
-        body["top_logprobs"] = 1
+        prov = {"sort": PROVIDER_SORT}
+        if PROVIDER_ORDER:
+            # ⚠️ `only`, NOT `order`. `order` is a preference list that can fall through;
+            # `only` is a hard whitelist. A blocked pick 404s with "guardrail restrictions
+            # and data policy" — that is the ACCOUNT data policy, not a bad slug.
+            # ⚠️ deepseek/fp8 (DeepSeek's OWN endpoint) is blocked on this account.
+            # gmicloud / novita / parasail / atlas-cloud pass; cloudflare is blocked too.
+            # ⚠️ Pin by provider SLUG (gmicloud), not by tag (gmicloud/fp8).
+            prov = {"only": PROVIDER_ORDER, "allow_fallbacks": PROVIDER_ALLOW_FALLBACKS}
+        if PROVIDER_MAX_PRICE:
+            prov["max_price"] = PROVIDER_MAX_PRICE
+        body["provider"] = prov
+        if USE_LOGPROBS:
+            # ⚠️ Not universal. openai/gpt-5.6-luna 400s on logprobs ("Provider returned
+            # error"), and the harness retried that 400 for hours before this was fixed.
+            body["logprobs"] = True
+            body["top_logprobs"] = 1
     if force_tool and BACKEND == "openrouter":
         body["tool_choice"] = {"type": "function", "function": {"name": "transmit"}}
     payload = json.dumps(body).encode()
@@ -588,11 +611,21 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
     if BACKEND == "openrouter":
         headers["Authorization"] = f"Bearer {API_KEY}"
     req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers)
+    _t0 = time.perf_counter()
     with urllib.request.urlopen(req, timeout=1800) as r:
         d = json.load(r)
+    _elapsed = time.perf_counter() - _t0
 
     # footgun #9: id + provider are the ONLY route to per-call forensics later
     log(f"[DEBUG or] id={d.get('id')} provider={d.get('provider')}")
+    # ⭐ Wall-clock per call. Neither OpenRouter nor mlx_lm return timing in `usage`, so
+    # without this the only throughput estimate is turn-to-turn deltas — which fold in
+    # prefill, the 2s sleep and network, and silently break if the loop ever changes.
+    # This is end-to-end for ONE request: prefill + decode, no sleep.
+    _u = d.get("usage") or {}
+    _ct = _u.get("completion_tokens") or 0
+    log(f"[TIMING] {_elapsed:.2f}s  {_ct} comp tok  "
+        f"{(_ct/_elapsed if _elapsed > 0 else 0):.1f} tok/s")
 
     msg = d["choices"][0]["message"]
     # OpenRouter returns thinking in `reasoning`, not `reasoning_content`
@@ -943,6 +976,13 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
                     wait = min(300, 60 * attempt)
                     log(f"[WAIT] Provider rate limit, no reset header — "
                         f"backing off {wait:.0f}s (assuming a per-minute window)")
+            elif e.code in (400, 404):
+                # ⚠️ PERMANENT. A 400 (unsupported parameter) or 404 ("No endpoints found" /
+                # blocked by data policy) will NEVER succeed on retry, and this loop used to
+                # keep trying until TRANSPORT_DEADLINE — six hours of burning the same error.
+                log(f"[ABORT {label}] HTTP {e.code} is a configuration error, not transport. "
+                    f"Not retrying.")
+                return rc, hist_content, tool_calls, lp, lp_colored, "transport", usage
             elif e.code in (502, 503, 504):
                 wait = min(600, 30 * attempt)
                 log(f"[WAIT] Provider capacity — backing off {wait:.0f}s")
