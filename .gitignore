@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 *.log
 .DS_Store
+
+# Run checkpoints — full conversation transcripts, grow to ~600KB per 200-turn
+# arm and are rewritten every turn. Recoverable by rerunning; not source.
+state/
+*.state.json

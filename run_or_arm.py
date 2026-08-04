@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Run one duologue_or arm against a named OpenRouter model.
+
+    python3 run_or_arm.py <model-id> <label> [max_tokens] [effort|-] [turns] \
+                          [reasoning_max] [n_ctx]  [--resume <state.json>] \
+                          [--scenario 18|19]
+
+Use "-" to skip any positional. `n_ctx` overrides the API-reported window — set
+it LOW (e.g. 16000) to force the trimming ladder on, which is the only way to
+run a model with a tight input-tokens-per-minute quota (free Gemma: 16k TPM, and
+a single request's input CANNOT be spread across minutes).
+
+`effort` is one of max|xhigh|high|medium|low|minimal|none (⚠️ the OpenRouter docs
+page omits `max`, but the API accepts it — send an invalid value and read the 400
+to get the authoritative list). Passing an effort sends ONLY `reasoning.effort`,
+which leaves the thinking budget unfenced. Pass "-" to skip it, in which case
+`reasoning.max_tokens` = `reasoning_max` (default 3000) is the fence.
+
+Rebinds duologue_or's module globals before calling main(), so parallel arms
+don't collide on log filenames.
+
+⚠️ N_CTX is read from the OpenRouter model list, NOT hardcoded. It used to be
+pinned at 262144 for every arm on the assumption that was <= every candidate's
+real window. That assumption broke: gpt-oss-120b's window is 131072, and the ling
+arm reached 127160 tokens by turn 200 — so a hardcoded 262144 would have let a
+run walk into a hard context error near the end, after an hour of work.
+Consequence to keep in mind: on a small-window model the trimming ladder CAN
+engage (it fires at 0.75 * N_CTX), so such an arm is not directly comparable to
+the untrimmed large-window arms.
+"""
+import sys, os, json, datetime, urllib.request
+import duologue_or as D
+
+def _split_args(argv):
+    """Split into positionals and --flag value pairs.
+
+    ⚠️ Do this BEFORE reading positionals. Skipping only the flag NAME leaves its
+    VALUE sitting in the positional stream — `--resume <path>` landed on the n_ctx
+    slot and died in int(). It failed loudly, which is the only reason it was cheap."""
+    pos_args, flags, i = [], {}, 0
+    while i < len(argv):
+        if argv[i].startswith("--"):
+            flags[argv[i]] = argv[i + 1] if i + 1 < len(argv) else True
+            i += 2
+        else:
+            pos_args.append(argv[i])
+            i += 1
+    return pos_args, flags
+
+
+ARGV_POS, ARGV_FLAGS = _split_args(sys.argv)
+model, label = ARGV_POS[1], ARGV_POS[2]
+ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def model_ctx(model_id, fallback=131072):
+    """Real context window from the API. Fall back SMALL, not large — a too-small
+    N_CTX only makes the harness trim early; a too-large one hard-errors."""
+    try:
+        req = urllib.request.Request(f"{D.BASE_URL}/models",
+                                     headers={"Authorization": f"Bearer {D.API_KEY}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            for m in json.load(r)["data"]:
+                if m["id"] == model_id:
+                    return int(m["context_length"])
+    except Exception as e:
+        print(f"# WARN: ctx lookup failed ({e}); falling back to {fallback}", flush=True)
+    return fallback
+
+
+def pos(i):
+    """Positional arg i, or None if absent / the '-' placeholder."""
+    if len(ARGV_POS) <= i:
+        return None
+    return None if ARGV_POS[i] == "-" else ARGV_POS[i]
+
+
+D.MODEL_OVERRIDE = model
+D.N_CTX = model_ctx(model)
+if pos(3): D.MAX_TOKENS = int(pos(3))
+if pos(4): D.REASONING_EFFORT = pos(4)   # unfences the thinking budget
+if pos(5):
+    for s in (D.SCENARIO_16, D.SCENARIO_17, D.SCENARIO_18, D.SCENARIO_19):
+        s["turns"] = int(pos(5))
+if "--scenario" in ARGV_FLAGS:
+    D.ACTIVE_SCENARIO = str(ARGV_FLAGS["--scenario"])   # "18" immersive | "19" mechanical
+if "--mirror-ban" in ARGV_FLAGS:
+    D.MIRROR_BAN = True        # echoed signals are transmitted but not delivered
+if "--timing-channel" in ARGV_FLAGS:
+    D.TIMING_CHANNEL = True    # report partner reasoning length as round-trip latency
+if "--state-block" in ARGV_FLAGS:
+    D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
+if "--no-symmetric-seed" in ARGV_FLAGS:
+    D.SYMMETRIC_SEED = False   # historical behaviour: A seeded, B bare
+if pos(6): D.REASONING_MAX = int(pos(6))
+if pos(7): D.N_CTX = int(pos(7))         # override, e.g. 16000 for free-gemma TPM
+if "--resume" in ARGV_FLAGS:
+    D.RESUME_FROM = ARGV_FLAGS["--resume"]
+# Durable, NOT /tmp — /tmp is wiped on reboot and a checkpoint you can't find
+# after a crash is not a checkpoint. One per label, overwritten each turn.
+D.STATE_PATH = f"/Users/anya/Projects/duologue/state/duologue-or-{label}.state.json"
+os.makedirs(os.path.dirname(D.STATE_PATH), exist_ok=True)
+D.LOG    = f"/tmp/duologue-or-{label}-{ts}.log"
+D.ICLOUD = ("/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/"
+            f"duologue-or-{label}-{ts}.log")
+# Clean reading twin — same name, .read.log. Turn header, incoming, reasoning, outcome.
+D.READLOG        = f"/tmp/duologue-or-{label}-{ts}.read.log"
+D.READLOG_ICLOUD = ("/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/"
+                    f"duologue-or-{label}-{ts}.read.log")
+
+print(f"# arm={label} model={model} n_ctx={D.N_CTX} max_tokens={D.MAX_TOKENS} "
+      f"effort={D.REASONING_EFFORT} reasoning_max={D.REASONING_MAX} log={D.LOG}", flush=True)
+D.main()
