@@ -40,8 +40,18 @@ def _split_args(argv):
     pos_args, flags, i = [], {}, 0
     while i < len(argv):
         if argv[i].startswith("--"):
-            flags[argv[i]] = argv[i + 1] if i + 1 < len(argv) else True
-            i += 2
+            # ⚠️ A flag takes a value ONLY if the next token exists and isn't itself a flag.
+            # This used to consume the next token unconditionally, so a BOOLEAN flag ate the
+            # following flag's name and pushed its value into the positional stream —
+            # `--per-agent-vocab --vocab-a suits` put "suits" on the n_ctx positional and died
+            # in int(). Boolean flags only worked at all because they happened to be last.
+            nxt = argv[i + 1] if i + 1 < len(argv) else None
+            if nxt is None or nxt.startswith("--"):
+                flags[argv[i]] = True
+                i += 1
+            else:
+                flags[argv[i]] = nxt
+                i += 2
         else:
             pos_args.append(argv[i])
             i += 1
@@ -90,6 +100,17 @@ if "--timing-channel" in ARGV_FLAGS:
     D.TIMING_CHANNEL = True    # report partner reasoning length as round-trip latency
 if "--state-block" in ARGV_FLAGS:
     D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
+if "--done-opt-out" in ARGV_FLAGS:
+    D.DONE_OPT_OUT = True      # legal silence instead of a forced junk transmission
+if "--simultaneous" in ARGV_FLAGS:
+    D.SIMULTANEOUS = True      # paired rounds; neither agent sees the other's move first
+if "--mirror-self" in ARGV_FLAGS:
+    D.MIRROR_BAN = True
+    D.MIRROR_BAN_SELF_N = int(ARGV_FLAGS["--mirror-self"])   # also block own last N
+if "--per-agent-vocab" in ARGV_FLAGS:
+    D.PER_AGENT_VOCAB = True
+if "--vocab-a" in ARGV_FLAGS: D.VOCAB_A = ARGV_FLAGS["--vocab-a"]
+if "--vocab-b" in ARGV_FLAGS: D.VOCAB_B = ARGV_FLAGS["--vocab-b"]
 if "--no-symmetric-seed" in ARGV_FLAGS:
     D.SYMMETRIC_SEED = False   # historical behaviour: A seeded, B bare
 if pos(6): D.REASONING_MAX = int(pos(6))

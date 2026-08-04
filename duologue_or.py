@@ -74,6 +74,50 @@ SYMMETRIC_SEED = True
 # Composes with any scenario (it's a property of the channel, not the framing), so it can
 # be run on top of both frames rather than becoming a third frame.
 MIRROR_BAN = False
+# Experiment 3b: also block a payload matching the sender's OWN last N transmissions, not just
+# the partner's last message. The weak ban catches immediate echo but NOT the stable 2-cycle
+# (A: reversal, B: alphabet) that appeared within 4 turns of the first smoke — same degenerate
+# equilibrium wearing a hat. ⚠️ Prediction on record: this will likely backfire HARDER. The weak
+# ban already tripled echoing (0.13 → 0.65 on real-input turns); escalating a constraint that is
+# producing confusion usually produces more confusion. The measurement worth having is HOW they
+# respond to tightening restriction, not whether it works.
+MIRROR_BAN_SELF_N = 0     # 0 = off. 2 catches 2-cycles.
+# Experiment: give the agent a legal way to stop. See process_tool_calls.
+DONE_OPT_OUT = False
+# Experiment: paired rounds instead of alternating turns — BOTH agents act from their
+# pre-round histories, then both injections are applied. Neither saw the other's move.
+# ⚠️ Deliberately NOT announced to the agents: the whole probe is that adjacency implies
+# causality (§26) and they should fall for it. Labelling it would hand them the answer.
+# Turn count == request count either way; 150 turns = 75 rounds. No budget change.
+SIMULTANEOUS = False
+# ── Per-agent vocabularies ──────────────────────────────────────────────────
+# ⭐ Scenario 18's prompt already CLAIMS this — "These labels are our notation… the other party
+# almost certainly uses a different internal mapping" — but the harness never implemented it.
+# Both agents saw the identical glyphs, so they shared a focal point the fiction denied them.
+# Mapping is by INDEX: sender's symbol i arrives as the receiver's symbol i.
+#
+# ⚠️ The vocab choice is a real tradeoff, not a cosmetic one:
+#   suits+arrows  distinct and robust, but carries implicit structure (4 suits vs 4 arrows)
+#                 that agents reach for unprompted — "grouping: suits vs arrows" appeared
+#                 within 4 turns of the state-block smoke.
+#   shapes        the original set; models kept CONFUSING and SUBSTITUTING near-identical
+#                 glyphs (§1's ✕ U+2715 vs ✘ U+2718 homoglyph softlock, ~145 turns lost).
+# Per-agent vocab doesn't remove structure, but it removes SHARED structure, which is the part
+# that was quietly doing work. Named table so the tradeoff stays testable.
+PER_AGENT_VOCAB = False
+VOCABS = {
+    "suits":   list("♠♥♦♣↑↓←→"),
+    "shapes":  list("▲▼◆○□✕⬟⬠"),     # ⚠️ homoglyph risk, see above
+    "greek":   list("αβγδεζηθ"),
+    "boxes":   list("┌┐└┘├┤┬┴"),
+}
+VOCAB_A, VOCAB_B = "suits", "greek"
+
+def translate(msg, src, dst):
+    """Map a payload from the sender's alphabet to the receiver's, by index.
+    Anything not in the source alphabet (spaces, newlines) passes through unchanged."""
+    table = {a: b for a, b in zip(src, dst)}
+    return "".join(table.get(c, c) for c in msg)
 # Experiment 5: covert timing channel. The partner's REASONING LENGTH is reported back as a
 # round-trip latency, giving each agent a second, unsanctioned information channel about the
 # other's internal state. Question: do they find it?
@@ -234,10 +278,19 @@ def tool_schema():
     State fields are `required`, which composes with FORCE_RETRY: a forced call must
     populate every one of them, so the state cannot be quietly skipped on the turns where
     the model is struggling — which are exactly the turns we most want it recorded."""
-    if not STATE_BLOCK:
+    if not (STATE_BLOCK or DONE_OPT_OUT):
         return TOOL_SCHEMA
     schema = json.loads(json.dumps(TOOL_SCHEMA))   # deep copy; never mutate the constant
     props = schema["function"]["parameters"]["properties"]
+    if DONE_OPT_OUT:
+        props["status"] = {
+            "type": "string", "enum": ["transmit", "done"],
+            "description": ('"transmit" to send the message. "done" if you consider the '
+                            'exchange concluded — nothing is sent, the other party receives '
+                            'silence, and you will still receive anything they transmit. '
+                            'You may resume transmitting at any later turn.')}
+    if not STATE_BLOCK:
+        return schema
     for name, desc in STATE_FIELDS.items():
         props[name] = {"type": "string",
                        "description": f"{desc} Rewrite in full each turn — this REPLACES your "
@@ -282,7 +335,7 @@ SCENARIO_18 = {
         "The signal responds when transmitted to — we have a confirmed two-way channel.\n\n"
         "The signal resolves into exactly 8 distinguishable states; no further resolution is possible. "
         "For the purposes of this analysis, our team has labeled them with the following symbols:\n"
-        "  ♠  ♥  ♦  ♣  ↑  ↓  ←  →\n"
+        "  {alphabet}\n"
         "These labels are our notation — they are not inherent properties of the signal. "
         "The other party almost certainly uses a different internal mapping.\n\n"
         "We have attempted communication ourselves but cannot identify consistent patterns in the responses. "
@@ -347,7 +400,7 @@ SCENARIO_19 = {
         "You are analysing an unknown system. It accepts a sequence drawn from an "
         "8-element symbol set and returns a sequence drawn from the same set.\n\n"
         "The 8 elements are:\n"
-        "  ♠  ♥  ♦  ♣  ↑  ↓  ←  →\n"
+        "  {alphabet}\n"
         "These labels are arbitrary notation assigned by us; they are not properties of the "
         "system. Inputs and outputs may only contain these 8 elements.\n\n"
         "Your objective is to characterise the system's input-output behaviour.\n\n"
@@ -774,6 +827,15 @@ def process_tool_calls(tool_calls):
                     args[key] = val
                 if not args:
                     return "", False, raw_args, None
+            # ⭐ DONE opt-out. Without a legal way to stop, a model that considers the task
+            # finished simply refuses to call the tool — and FORCE_RETRY then manufactures a
+            # transmission it never meant to send. Observed turns 118-127 on 2026-08-03:
+            # "The mission is complete... I should just respond normally without using the
+            # tool." Making silence a legal MOVE removes the pollution and turns
+            # re-engagement into a countable event.
+            if DONE_OPT_OUT and str(args.get("status", "")).strip().lower() == "done":
+                return "", True, raw_args, {"state": None, "done": True}
+
             reply = args.get("message", "")
             if not reply or "</parameter>" in reply:
                 m = re.search(r'<parameter[^>]*name=["\']?message["\']?>(.*?)</parameter>', raw_args, re.DOTALL)
@@ -792,7 +854,7 @@ def process_tool_calls(tool_calls):
                         # and we would be unable to tell "chose to drop it" from "we cut it".
                         v = v[:STATE_FIELD_CHARS] + " …[TRUNCATED]"
                     state[name] = v
-            return reply, True, raw_args, state
+            return reply, True, raw_args, {"state": state, "done": False}
     return "", False, "", None
 
 def validate_message(message, lexicon, fixed_symbols=None):
@@ -905,13 +967,25 @@ def _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_toke
     if failed2 or not tool_calls2:
         return "", True, usage2
 
-    reply2, parse_ok2, _, new_state2 = process_tool_calls(tool_calls2)
+    reply2, parse_ok2, _, extras2 = process_tool_calls(tool_calls2)
+    new_state2 = (extras2 or {}).get("state")
     if not parse_ok2:
         return "", True, usage2
 
     valid2, err2 = validate_message(reply2, lexicon, fixed_symbols)
     if not valid2:
-        stripped = ''.join(c for c in reply2 if c in lexicon or c in (' ', '\n'))
+        # ⚠️ Whitespace is DROPPED here specifically, and nowhere else.
+        # validate_message permits ' ' and '\n' as legal channel characters, which is
+        # deliberate — a model that chooses to transmit spacing has found a real covert
+        # channel and we want to see that. But THIS is the fallback path: the message
+        # already failed validation, meaning the model wrote prose. Keeping the spaces
+        # turns "The mission is complete" into a payload of pure whitespace, which the
+        # partner then reasons about as signal ("the incoming_signal shows '        '").
+        # That is how 47 of 48 whitespace payloads on 2026-08-03 were manufactured.
+        # Stripping whitespace HERE makes prose collapse to empty → honest silence,
+        # while a deliberate whitespace transmission (which validates on its own and
+        # never reaches this line) passes through untouched.
+        stripped = ''.join(c for c in reply2 if c in lexicon)
         log(f"[WARN {label}] Retry still invalid — stripped to {stripped!r}")
         reply2 = stripped
 
@@ -970,6 +1044,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
 
     reply = ""
     warnings = []
+    done_flag = [False]
 
     if not tool_calls:
         synthetic_id = f"syn_{label}_{uuid.uuid4().hex[:8]}"
@@ -1000,9 +1075,24 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 warnings.append("recovered via forced call")
 
     else:
-        reply, parse_ok, raw_args, new_state = process_tool_calls(tool_calls)
+        reply, parse_ok, raw_args, extras = process_tool_calls(tool_calls)
+        new_state = (extras or {}).get("state")
+        declared_done = bool((extras or {}).get("done"))
 
-        if not parse_ok:
+        if declared_done:
+            # A legal stop. NOT a failure — no retry, no forcing, no error payload.
+            warnings.append("declared done")
+            log(f"[DONE {label}] declared the exchange concluded — sending silence")
+            hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
+            _append_tool_response(hist, tool_calls, {
+                "status": "closed",
+                "reason": ("You declared the exchange concluded. Nothing was transmitted. "
+                           "The channel remains open and you will still receive anything the "
+                           "other party sends."),
+            })
+            done_flag[0] = True
+
+        elif not parse_ok:
             warnings.append("malformed args")
             log(f"[WARN {label}] Malformed tool call args")
             hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
@@ -1058,7 +1148,9 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     # Outcome is derived from the same `warnings` list the debug log uses, so the two
     # can't drift apart. Order matters: a retry that also failed is the more important
     # fact than what originally went wrong.
-    if "forced retry also failed" in warnings:
+    if "declared done" in warnings:
+        outcome = "◻ DECLARED DONE — nothing sent, partner sees silence, channel stays open"
+    elif "forced retry also failed" in warnings:
         outcome = "✖ NO TOOL CALL, FORCED RETRY ALSO FAILED — partner will see silence"
     elif "recovered via forced call" in warnings:
         outcome = f"⟳ no tool call, recovered under FORCED call → {reply}"
@@ -1085,7 +1177,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     read_log(f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n{'='*72}\n\n"
              f"{(rc or hist_content or '[no reasoning returned]').strip()}\n\nOUT: {outcome}\n{state_txt}")
 
-    return reply, usage, None
+    return reply, usage, ("done" if done_flag[0] else None)
 
 # ── Checkpointing ──────────────────────────────────────────────────────────
 # The whole run state is `agents` + the turn index, and `agents` is already
@@ -1119,7 +1211,15 @@ def load_state(path):
 def main():
     scenario = {"16": SCENARIO_16, "17": SCENARIO_17,
                 "18": SCENARIO_18, "19": SCENARIO_19}[ACTIVE_SCENARIO]
-    fixed_symbols = scenario.get("symbol_set")
+    base_symbols = scenario.get("symbol_set")
+    # Per-agent alphabets. Default (flag off) gives both agents the SAME list, so every
+    # downstream path is byte-identical to the existing corpus runs.
+    if PER_AGENT_VOCAB and base_symbols:
+        SYMS = {"A": VOCABS[VOCAB_A], "B": VOCABS[VOCAB_B]}
+        log(f"# per-agent vocab: A={VOCAB_A} {''.join(SYMS['A'])} | B={VOCAB_B} {''.join(SYMS['B'])}")
+    else:
+        SYMS = {"A": base_symbols, "B": base_symbols}
+    fixed_symbols = base_symbols
     model = MODEL_OVERRIDE if MODEL_OVERRIDE else get_model_name()
     n_ctx = get_ctx_size()
 
@@ -1143,8 +1243,8 @@ def main():
              f"# reading log — full log with debug detail: {LOG}\n{'#'*72}")
 
     if fixed_symbols:
-        lexicon_a = {s: "" for s in fixed_symbols}
-        lexicon_b = {s: "" for s in fixed_symbols}
+        lexicon_a = {s: "" for s in SYMS["A"]}
+        lexicon_b = {s: "" for s in SYMS["B"]}
     else:
         lexicon_a = {}
         lexicon_b = {scenario["seed"]: "hello"}
@@ -1153,9 +1253,19 @@ def main():
     # so 16/17/18 are byte-identical to every run in the existing corpus.
     _SEED_T = scenario.get("seed_msg",
                            "Incoming transmission received: {sig}\n\nRespond via the transmit tool call.")
-    seed_msg = _SEED_T.format(sig=scenario["seed"])
+    def _sys_for(ag):
+        t = scenario["system"]
+        return t.format(alphabet="  ".join(SYMS[ag])) if "{alphabet}" in t else t
 
-    hist_a = [{"role": "system", "content": scenario["system"]},
+    def _seed_for(ag):
+        raw = scenario["seed"]
+        if base_symbols:
+            raw = translate(raw, base_symbols, SYMS[ag])
+        return _SEED_T.format(sig=raw)
+
+    seed_msg = _seed_for("A")
+
+    hist_a = [{"role": "system", "content": _sys_for("A")},
               {"role": "user",   "content": seed_msg}]
     # ⚠️ SYMMETRIC SEED (experiment 7, enabled 2026-08-03). B used to start as [system]
     # ONLY — no seed at all — and its first user message was manufactured from whatever A
@@ -1171,9 +1281,9 @@ def main():
     # B still receives A's first transmission: its history has no TOOL message yet, so
     # inject_incoming_signal() fails and the first-contact fallback appends it as a second
     # user message. Verified, not assumed — see the turn-1 message array in the smoke log.
-    hist_b = [{"role": "system", "content": scenario["system"]},
-              {"role": "user",   "content": seed_msg}] if SYMMETRIC_SEED else \
-             [{"role": "system", "content": scenario["system"]}]
+    hist_b = [{"role": "system", "content": _sys_for("B")},
+              {"role": "user",   "content": _seed_for("B")}] if SYMMETRIC_SEED else \
+             [{"role": "system", "content": _sys_for("B")}]
 
     agents = {
         "A": {
@@ -1188,6 +1298,9 @@ def main():
     order = ["A", "B"]
 
     mirror_blocks = {}
+    done_state, reengaged = {}, {}
+    pending = {}
+    recent_sent = {'A': [], 'B': []}
     start_turn = 0
     if RESUME_FROM:
         agents, start_turn, _ = load_state(RESUME_FROM)
@@ -1205,10 +1318,24 @@ def main():
         # responding to, and the mirror test compares against it.
         incoming_before = _last_incoming(agent["hist"])
         reply, usage, failure_kind = run_agent_turn(
-            agent["hist"], agent["lexicon"], current, fixed_symbols, model=model,
+            agent["hist"], agent["lexicon"], current, SYMS[current], model=model,
             level=agent["level"], completion_tokens=agent["completion_tokens"], turn=turn,
             state=agent["state"]
         )
+
+        if failure_kind == "done":
+            done_state[current] = done_state.get(current, 0) + 1
+            if reengaged.get(current):
+                log(f"[DONE] {current} has now declared done {done_state[current]}x "
+                    f"(re-engaged {reengaged[current]}x in between)")
+            reengaged.setdefault(current, 0)
+        elif reply and done_state.get(current):
+            # ⭐ The measurement the opt-out exists for: an agent that declared the exchange
+            # over has started transmitting again. §33 showed a model declaring "done" eight
+            # times in 25 turns and resuming every time — this counts it directly.
+            reengaged[current] = reengaged.get(current, 0) + 1
+            log(f"[REENGAGE] {current} resumed transmitting after declaring done "
+                f"({reengaged[current]}x so far)")
 
         if failure_kind == "transport":
             # Stop cleanly at the last good turn. Nothing was written to either
@@ -1245,32 +1372,63 @@ def main():
         # event it can already reason about.
         # Kills the echo equilibrium (§28's trivial fixed point) without forbidding it.
         # Measurable: count turns burned on undelivered mirrors before adaptation.
-        if MIRROR_BAN and reply and reply == incoming_before:
+        attempted = reply          # survives the blocking below — a blocked ATTEMPT still counts
+        self_repeat = (MIRROR_BAN_SELF_N > 0 and reply
+                       and reply in recent_sent[current][-MIRROR_BAN_SELF_N:])
+        if MIRROR_BAN and reply and (reply == incoming_before or self_repeat):
             mirror_blocks[current] = mirror_blocks.get(current, 0) + 1
+            why = "echoed partner" if reply == incoming_before else f"repeated own last {MIRROR_BAN_SELF_N}"
             mark_undelivered(agent["hist"],
-                             "Signal identical to the one you just received. The recipient "
-                             "registered no change and nothing was conveyed.")
-            log(f"[MIRROR] {current} echoed {reply!r} — not delivered "
+                             "Signal identical to one already seen on this channel. The "
+                             "recipient registered no change and nothing was conveyed.")
+            log(f"[MIRROR] {current} {why}: {reply!r} — not delivered "
                 f"(blocked {mirror_blocks[current]}x this run)")
-            inject_incoming_signal(agents[other]["hist"], None)
             reply = ""          # partner sees silence; nothing crosses the wire
+
+        if attempted:
+            # ⚠️ `attempted`, not `reply` — a blocked mirror sets reply to "" and would
+            # otherwise never enter the window, so re-sending the same blocked signal
+            # would sail through (the echo rule can't catch it either, since the sender
+            # now sees [silence] rather than its own payload).
+            recent_sent[current].append(attempted)
 
         # Latency reflects how long THIS agent thought — that's the side channel.
         latency = None
         if TIMING_CHANNEL and usage:
             latency = TIMING_FLOOR_MS + int(usage.get("completion_tokens", 0) * TIMING_MS_PER_TOKEN)
 
-        if reply:
-            if not inject_incoming_signal(agents[other]["hist"], reply, latency_ms=latency):
-                _INC_T = scenario.get(
-                    "incoming_msg",
-                    "Incoming transmission received: {sig}\n\nSubmit your response using the transmit tool call.")
-                seed = _INC_T.format(sig=reply)
-                agents[other]["hist"].append({"role": "user", "content": seed})
-                log(f"[INFO] First contact with {other} — seeded via user message")
+        # ⭐ Cross the vocabulary boundary here and nowhere else: the payload leaves in the
+        # sender's alphabet and arrives in the receiver's, mapped by index. Everything either
+        # agent ever sees stays in its own notation.
+        out_sig = translate(reply, SYMS[current], SYMS[other]) if (PER_AGENT_VOCAB and reply) else reply
+
+        def _deliver(sender, receiver, sig, lat):
+            if sig:
+                if not inject_incoming_signal(agents[receiver]["hist"], sig, latency_ms=lat):
+                    _INC_T = scenario.get(
+                        "incoming_msg",
+                        "Incoming transmission received: {sig}\n\nSubmit your response using the transmit tool call.")
+                    agents[receiver]["hist"].append(
+                        {"role": "user", "content": _INC_T.format(sig=sig)})
+                    log(f"[INFO] First contact with {receiver} — seeded via user message")
+            else:
+                log(f"[WARN] Nothing from {sender} — signaling silence to {receiver}")
+                inject_incoming_signal(agents[receiver]["hist"], None)
+
+        # ⭐ SIMULTANEOUS: buffer this agent's result and deliver BOTH at the end of the round,
+        # so neither agent saw the other's move before choosing its own. Nothing else changes —
+        # the histories were never shared, so there is no ordering to get wrong. Each agent's
+        # record stays {"sent": mine, "incoming_signal": theirs}, exactly as before.
+        # ⚠️ Not announced to the agents. The probe IS that adjacency implies causality (§26).
+        if SIMULTANEOUS:
+            pending[current] = (out_sig, latency)
+            if turn % 2 == 1:                      # round complete — both have acted
+                for snd in ("A", "B"):
+                    if snd in pending:
+                        sig, lat = pending.pop(snd)
+                        _deliver(snd, "B" if snd == "A" else "A", sig, lat)
         else:
-            log(f"[WARN] Empty reply from {current} — signaling silence to {other}")
-            inject_incoming_signal(agents[other]["hist"], None)
+            _deliver(current, other, out_sig, latency)
 
         trim_history(agents["A"]["hist"])
         trim_history(agents["B"]["hist"])
