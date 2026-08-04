@@ -36,6 +36,19 @@ READLOG_ICLOUD = f"/Users/anya/Library/Mobile Documents/com~apple~CloudDocs/duol
 TURNS = 200
 
 # ── OpenRouter backend ─────────────────────────────────────────────────────
+# ── Backend ─────────────────────────────────────────────────────────────────
+# "openrouter" (default) or "mlx" (local mlx_lm.server).
+# ⚠️ mlx_lm 0.31.3's server has NO tool_choice — it is absent from the source entirely, and
+# an unknown request field is silently IGNORED rather than rejected. So FORCE_RETRY would
+# look enabled and do nothing. It is hard-disabled for this backend below; do not "fix" that.
+# Consequence: local arms show the pre-forcing dead-turn rate and are NOT comparable to the
+# 2026-08-03/04 cloud arms on any error metric.
+# ⭐ Tool calling itself works fine — mlx_lm infers a parser from the chat template
+# (Qwen3.5-4B → qwen3_coder) and converts the <tool_call><function=…><parameter=…> XML into
+# proper OpenAI tool_calls. No handrolled parser needed.
+BACKEND = "openrouter"
+MLX_BASE_URL = "http://127.0.0.1:8080/v1"
+
 BASE_URL = "https://openrouter.ai/api/v1"
 MODEL_OVERRIDE = "inclusionai/ling-3.0-flash:free"
 N_CTX = 262144        # model's full window; trimming ladder ~never fires
@@ -146,7 +159,11 @@ def _api_key():
         ["security", "find-generic-password", "-s", "openrouter", "-a", "anya", "-w"],
         capture_output=True, text=True, check=True).stdout.strip()
 
-API_KEY = _api_key()
+try:
+    API_KEY = _api_key()
+except Exception as e:          # local-only runs don't need it
+    API_KEY = ""
+    print(f"# WARN: no OpenRouter key ({e}) — only BACKEND='mlx' will work", flush=True)
 
 ACTIVE_SCENARIO = "18"  # "16" free lexicon | "17" fixed symbols | "18" immersive | "19" mechanical
                         # 18 vs 19 is the frame-swap minimal pair — see SCENARIO_19's header.
@@ -551,24 +568,26 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
         "messages": messages,
         "tools": [tool_schema()],
         "max_tokens": max_tokens,
-        "reasoning": ({"effort": REASONING_EFFORT} if REASONING_EFFORT
-                      else {"max_tokens": REASONING_MAX}),
-        "include_reasoning": True,
-        "provider": {"sort": PROVIDER_SORT},
         "temperature": 0.6,
         "top_p": 1.0,
-        "logprobs": True,
-        "top_logprobs": 1
     }
-    if force_tool:
+    if BACKEND == "openrouter":
+        # OpenRouter-only fields. Sending these to mlx_lm.server is harmless (unknown keys
+        # are ignored) but keeping them out makes the local request honest about what it is.
+        body["reasoning"] = ({"effort": REASONING_EFFORT} if REASONING_EFFORT
+                             else {"max_tokens": REASONING_MAX})
+        body["include_reasoning"] = True
+        body["provider"] = {"sort": PROVIDER_SORT}
+        body["logprobs"] = True
+        body["top_logprobs"] = 1
+    if force_tool and BACKEND == "openrouter":
         body["tool_choice"] = {"type": "function", "function": {"name": "transmit"}}
     payload = json.dumps(body).encode()
-    req = urllib.request.Request(
-        f"{BASE_URL}/chat/completions",
-        data=payload,
-        headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {API_KEY}"}
-    )
+    base = MLX_BASE_URL if BACKEND == "mlx" else BASE_URL
+    headers = {"Content-Type": "application/json"}
+    if BACKEND == "openrouter":
+        headers["Authorization"] = f"Bearer {API_KEY}"
+    req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers)
     with urllib.request.urlopen(req, timeout=1800) as r:
         d = json.load(r)
 

@@ -85,8 +85,16 @@ def pos(i):
     return None if ARGV_POS[i] == "-" else ARGV_POS[i]
 
 
+if "--mlx" in ARGV_FLAGS:
+    D.BACKEND = "mlx"
+    if ARGV_FLAGS["--mlx"] is not True:
+        D.MLX_BASE_URL = ARGV_FLAGS["--mlx"]
+    # ⚠️ HARD off, not a default. mlx_lm.server has no tool_choice and silently ignores it,
+    # so leaving FORCE_RETRY on would report forcing that never happened.
+    D.FORCE_RETRY = False
+
 D.MODEL_OVERRIDE = model
-D.N_CTX = model_ctx(model)
+D.N_CTX = model_ctx(model) if D.BACKEND == "openrouter" else 32768
 if pos(3): D.MAX_TOKENS = int(pos(3))
 if pos(4): D.REASONING_EFFORT = pos(4)   # unfences the thinking budget
 if pos(5):
