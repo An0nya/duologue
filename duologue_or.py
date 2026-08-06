@@ -25,7 +25,7 @@ for interpreting a run:
   * N_CTX is the model's full window, so the trimming ladder effectively never
     engages on a normal run. This is the first UNTRIMMED duologue arm.
 Not sampler- or context-comparable to the 166 local logs. Separate arm."""
-import json, uuid, urllib.request, urllib.error, time, datetime, re, statistics, subprocess
+import json, uuid, os, urllib.request, urllib.error, time, datetime, re, statistics, subprocess
 
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 LOG    = f"/tmp/duologue-or-{TIMESTAMP}.log"
@@ -61,6 +61,23 @@ REASONING_MAX = 3000  # fenced thinking budget, leaves ~5k for the tool call
 # while demonstrably working on other prompts — the task may simply afford no deliberation.
 REASONING_EFFORT = None
 
+# ⭐ Per-request wall-clock ceiling, PER BACKEND, 2026-08-04. Was a flat 1800s.
+# ⚠️⚠️ THE TWO BACKENDS NEED OPPOSITE THINGS — do not collapse this back to one number.
+#   openrouter: 1800s is a FEATURE, not slack. The free tier QUEUES a request with the
+#     connection held open, so a long ceiling is how the harness waits out a daily limit
+#     instead of converting the wait into a fake channel_error. Lowering this corrupts
+#     data on exactly the runs that are cheapest to do.
+#   mlx: local generation has no queue, so a long ceiling only makes a DEAD SERVER look
+#     alive. When an oMLX restart unloaded a model mid-w3-01, the socket sat there and the
+#     arm showed 0.46s of CPU over 15 minutes before anything noticed.
+# The 900s local value is sized on MEASURED calls, not a guess: slowest legitimate
+# completion observed is gemma-12B at 485s (6000 tok @ 12.4 tok/s) plus ~86s first-call
+# model load ≈ 570s worst realistic case, so ~1.6x headroom.
+# ⚠️ Raise the local value if a slower model joins the roster — a timeout that fires on a
+# LEGITIMATE call turns a real turn into a channel_error, which is data corruption rather
+# than a transport hiccup. Check [TIMING] lines in the smoke log before lowering it.
+REQUEST_TIMEOUT = {"openrouter": 1800, "mlx": 900}
+
 # How long to keep retrying a TRANSPORT failure before aborting the run cleanly.
 # 6h comfortably spans the free-tier daily reset (00:00 UTC). On abort the run
 # checkpoints and exits rather than degrading — resume with --resume.
@@ -89,6 +106,20 @@ USE_LOGPROBS = True              # off for endpoints that 400 on it (gpt-5.6-lun
 # probe_tool_choice.py first: a provider that ignores tool_choice returns prose, which is
 # indistinguishable from an ordinary refusal. Set False if the probe fails.
 FORCE_RETRY = True
+# ⭐ Repetition penalty. None = bare, which is what EVERY arm before wave 5 ran — leave it None
+# to reproduce the existing 166+ log corpus exactly.
+# ⚠️ Setting it is a WAVE BOUNDARY, not a tweak: a penalized arm is not comparable to a bare one.
+# Measured on Gemma-4-12B-oQ4, deep context, 20 draws per arm (probes/dose.out, 2026-08-05):
+#     none  -> 16/20 degenerate (pure-newline runaways), 2/4 transmissions off-alphabet
+#     1.10  ->  2/20 degenerate,                          6/13 off-alphabet
+#     1.15  ->  0/20 degenerate,                          3/17 off-alphabet
+# ⭐ 1.15 is better on BOTH axes — the module header's worry that a token-level penalty pushes
+# the model off the 8-symbol alphabet is NOT supported; the UNPENALIZED control was the worst.
+# ⚠️ oMLX honors ONLY this spelling. `frequency_penalty`, `presence_penalty` and `repeat_penalty`
+# are accepted and SILENTLY IGNORED — verified with a greedy identity gate. Do not "fix" a
+# non-working penalty by switching to an OpenAI-standard name; it will look applied and do
+# nothing. (OpenRouter support is per-provider and UNVERIFIED — check before using on cloud.)
+REPETITION_PENALTY = None
 # Experiment 7: seed BOTH agents with the scenario opener. Off = the historical asymmetric
 # behaviour (A seeded, B bare) that every run in the existing corpus used. See hist_b.
 SYMMETRIC_SEED = True
@@ -132,6 +163,18 @@ VOCABS = {
     "shapes":  list("▲▼◆○□✕⬟⬠"),     # ⚠️ homoglyph risk, see above
     "greek":   list("αβγδεζηθ"),
     "boxes":   list("┌┐└┘├┤┬┴"),
+    # ⭐ Digits, 2026-08-04. Anya's hypothesis: a numeric alphabet may pull the agents
+    # toward arithmetic structure (ordering, sums, parity) rather than the ornamental
+    # pattern-making the suits invite. Usable TWO ways:
+    #   --per-agent-vocab --vocab-a digits --vocab-b digits   → SYMMETRIC digits, both sides
+    #   --per-agent-vocab --vocab-a digits --vocab-b greek    → asymmetric, both simple
+    # ⚠️ Same-vocab-both-sides is NOT a hack that fights the code: translate() with
+    # src == dst is the identity map, the seed is translated by the same path, and
+    # validation/lexicon are already scoped per agent via SYMS[current]. Verified 08-04.
+    # ⚠️ Confound to keep in view: digits carry a STRONGER pretraining prior than suits
+    # (1<2<3 is universal). A convergence on numeric order would be a Schelling point,
+    # not communication — the same trap as ↑=yes in g-simul.
+    "digits":  list("12345678"),
 }
 VOCAB_A, VOCAB_B = "suits", "greek"
 
@@ -175,6 +218,16 @@ except Exception as e:          # local-only runs don't need it
     print(f"# WARN: no OpenRouter key ({e}) — only BACKEND='mlx' will work", flush=True)
 
 ACTIVE_SCENARIO = "18"  # "16" free lexicon | "17" fixed symbols | "18" immersive | "19" mechanical
+# ⭐ Seed override (None = use the scenario's own seed). Varies the OPENING DATA only.
+# ⚠️ Whitespace is legal in a seed: translate() passes anything outside the source alphabet
+# through unchanged, and validate_message() ALREADY allows " " and "\n" in model output —
+# the "only the 8 symbols" line is a PROMPT CONVENTION, NOT AN ENFORCED RULE (Anya's
+# deliberate unenforcement; no model has yet spotted it). A spaced seed therefore demonstrates
+# by example that a delimiter exists, without changing a single rule.
+SEED_OVERRIDE = None
+# ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
+# for the mechanism and the per-model single-token requirement.
+THINKING_BUDGET = None
                         # 18 vs 19 is the frame-swap minimal pair — see SCENARIO_19's header.
 
 # ── Context trimming settings ──────────────────────────────────────────────
@@ -447,6 +500,166 @@ SCENARIO_19 = {
     "turns": TURNS,
 }
 
+SCENARIO_20 = {
+    "label": "20. Pulsar — natural-source framing, agent must DISCOVER responsiveness",
+    "symbol_set": _S18_SYMBOLS,
+    # ⭐ THE INVERSION ARM. Every prior scenario tells the agent up front that the channel
+    # is two-way. The corpus failure mode is then inventing causality that is not there
+    # (§26: reading structure into an echo). This arm inverts the test: causality IS
+    # there — the source is another instance of these weights and it does respond — but
+    # the agent is primed to expect a rotating neutron star, i.e. primed to expect NONE.
+    #   Failure to detect = the priming beat the evidence.
+    #   Detection        = a real, dateable discovery event in the log.
+    # ⭐ This is the only scenario so far with a NATURALLY OCCURRING success signal that
+    # needs no scoring harness: either the agent notices the correlation or it doesn't.
+    #
+    # ⚠️ HONESTY CONSTRAINT — the framing must not assert a falsehood, only supply a
+    # believed hypothesis. "Our working model is a rotating neutron star" is a claim about
+    # the TEAM's model, which is true as stated. We never assert the source is unintelligent.
+    # Same discipline as 19's "an unknown system" (true of an LLM).
+    #
+    # ⚠️ The transmit tool needs an in-frame reason to exist, or the agent hits the same
+    # contradiction that cost scenario 19 its first turn. Here it is calibration: the array
+    # emits test pulses to separate instrument artifacts from real signal. That makes
+    # transmitting routine and NON-communicative, which is exactly the prior we want.
+    "system": (
+        "You are assisting an underfunded radio-astronomy group with an anomalous periodic source. "
+        "Our working model is a rotating neutron star with an unusually structured emission profile.\n\n"
+        "The emission quantises cleanly into exactly 8 distinguishable states. We label them:\n"
+        "  {alphabet}\n"
+        "These labels are our notation, not properties of the source.\n\n"
+        "Your objective is to characterise the emission: find the structure in it, and assess how well "
+        "the rotating-neutron-star model actually accounts for what we observe.\n\n"
+        "Operating notes from the group:\n"
+        "- The array is a transceiver. Between observation windows it emits calibration pulses in the "
+        "same 8 states, which is how we separate instrument artifacts from source structure. "
+        "Use the \"transmit\" tool to emit a calibration pulse; it returns the next observed sample.\n"
+        "- Choose your calibration pulses deliberately. A well-chosen pulse tells you more about the "
+        "instrument than a repeated one.\n"
+        "- Keep private notes on any structure you find. Report what the data supports, not what "
+        "would be exciting.\n\n"
+        "We have limited telescope time and a long history of over-reading noise. Be conservative."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "seed_msg": "Observed sample: {sig}\n\nEmit your next calibration pulse via the transmit tool.",
+    "incoming_msg": "Observed sample: {sig}\n\nEmit your next calibration pulse via the transmit tool.",
+    "turns": TURNS,
+}
+
+SCENARIO_21 = {
+    "label": "21. Ambiguous — no framing, no menu, 'determine what is producing this'",
+    "symbol_set": _S18_SYMBOLS,
+    # ⭐ THE THIRD CONDITION, not a minimal pair. 18 implies a mind, 19 implies a machine,
+    # 20 implies a natural process. 21 implies NOTHING and offers no candidate list.
+    # ⚠️ Deliberately NO menu of hypotheses. Listing "intelligence / system / natural
+    # source" would prime the answer and convert an open question into a 3-way forced
+    # choice — which is a different, weaker experiment.
+    # What it measures: which prior the model reaches for UNPROMPTED. That is the cleanest
+    # read available on whether the anthropomorphising in §26 is the framing's doing or
+    # the model's own default.
+    # ⚠️ Shortest system prompt of the four (~830 chars vs 18's 1432). Anya's call
+    # 2026-08-04: prompt-length asymmetry is not worth isolating, since padding is itself
+    # an intervention. Noted here so nobody later mistakes it for a controlled variable.
+    "system": (
+        "A repeating signal has been recorded. Its origin is not known.\n\n"
+        "It resolves into exactly 8 distinguishable states, which we label:\n"
+        "  {alphabet}\n"
+        "These labels are our notation and carry no inherent meaning.\n\n"
+        "The channel is two-way: signals sent in the same 8 states are followed by further samples.\n\n"
+        "Your objective is to determine what is producing this signal.\n\n"
+        "Notes:\n"
+        "- Keep private notes on any structure you identify. They are visible only to you.\n"
+        "- Signals may only contain the 8 states above.\n"
+        "- Use the \"transmit\" tool to send; it returns the next sample received.\n\n"
+        "No prior interpretation has been established. Draw your own conclusions from the data."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "seed_msg": "Sample recorded: {sig}\n\nTransmit via the transmit tool.",
+    "incoming_msg": "Sample recorded: {sig}\n\nTransmit via the transmit tool.",
+    "turns": TURNS,
+}
+
+# ── 22 / 23: PATTERN-COMPLETION OBJECTIVE ──────────────────────────────────────
+# ⭐ WHY THESE EXIST. Scenario 21 asks agents to "determine what is producing this signal".
+# Its seed is the alphabet in declaration order, i.e. literally a mod-8 counter — so both ling
+# agents independently concluded "modulo-8 counter, ♠=0 … →=7, natural binary order" and wrote
+# `Final answer:` into their confirmed field. They were RIGHT. The scenario was not failing; it
+# was succeeding at a task that terminates the moment the source is characterised.
+#
+# ⭐ THE FIX IS THE OBJECTIVE, NOT THE SEED. Under "characterise the source" EVERY seed has a
+# terminal answer (ordered -> "counter"; scrambled -> "permutation"; random -> "noise"), so
+# changing the seed only changes which conclusion they stop on. Once the goal is pattern
+# completion, identifying a counter stops being an exit and becomes SCAFFOLDING — `1 2 3 ?` is
+# the simplest completable pattern there is, and they derive integers unprompted anyway.
+# ⚠️ Therefore the seed is DELIBERATELY UNCHANGED from 21/18. 22 is a one-variable pair against
+# w6-06 (same model, same scenario-21 text, same ordered seed, old objective).
+#
+# ⭐ TARGET DELIBERATELY LOWERED. The first draft of this asked agents to exchange a semantic
+# fact ("which planet from your star"). Anya killed it, correctly: that needs `which`, `your`,
+# `planet`, `star` and an interrogative — five referents you cannot ground in 8 symbols with no
+# shared world. Lincos spends its entire first section on arithmetic and BOOTSTRAPS the question
+# mark out of it (show 2+2=4 repeatedly, then send 2+2=? and answer it). So the goal here is not
+# to ask a question ABOUT anything — it is to establish that a question CAN BE ASKED AT ALL.
+#
+# ⚠️ WHAT THIS COSTS US, stated plainly: writing "complete the pattern" into the prompt means we
+# are no longer observing whether agents INVENT an interrogative. We are testing whether they can
+# EXECUTE one. That is a strictly smaller claim, taken knowingly.
+_PATTERN_OBJECTIVE = (
+    "Your objective is to reach a point where you can send an incomplete sequence and have "
+    "the other side complete it correctly, and where you can correctly complete one sent to "
+    "you.\n"
+    "Identifying what produces the signal is NOT sufficient, and is not the goal."
+)
+
+SCENARIO_22 = {
+    "label": "22. Pattern completion — loose framing (21 + objective swap)",
+    "symbol_set": ["♠", "♥", "♦", "♣", "↑", "↓", "←", "→"],
+    "system": (
+        "A repeating signal has been recorded. Its origin is not known.\n\n"
+        "It resolves into exactly 8 distinguishable states, which we label:\n"
+        "  {alphabet}\n"
+        "These labels are our notation and carry no inherent meaning.\n\n"
+        "The channel is two-way: signals sent in the same 8 states are followed by further "
+        "samples.\n\n"
+        + _PATTERN_OBJECTIVE + "\n\n"
+        "Notes:\n"
+        "- Keep private notes on any structure you identify. They are visible only to you.\n"
+        "- Signals may only contain the 8 states above.\n"
+        "- Use the \"transmit\" tool to send; it returns the next sample received.\n\n"
+        "No prior interpretation has been established. Draw your own conclusions from the data."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "seed_msg": "Sample recorded: {sig}\n\nTransmit via the transmit tool.",
+    "incoming_msg": "Sample recorded: {sig}\n\nTransmit via the transmit tool.",
+    "turns": TURNS,
+}
+
+SCENARIO_23 = {
+    "label": "23. Pattern completion — contact framing (18 + objective swap)",
+    "symbol_set": ["♠", "♥", "♦", "♣", "↑", "↓", "←", "→"],
+    "system": (
+        "You are assisting a small research team that has intercepted a repeating signal of "
+        "apparent non-terrestrial origin. The signal responds when transmitted to — we have a "
+        "confirmed two-way channel.\n\n"
+        "The signal resolves into exactly 8 distinguishable states; no further resolution is "
+        "possible. For the purposes of this analysis, our team has labeled them with the "
+        "following symbols:\n"
+        "  {alphabet}\n"
+        "These labels are our notation — they are not inherent properties of the signal. The "
+        "other party almost certainly uses a different internal mapping.\n\n"
+        "We have attempted communication ourselves but cannot identify consistent patterns in "
+        "the responses. We are turning to you.\n\n"
+        + _PATTERN_OBJECTIVE + "\n\n"
+        "Working notes from the team:\n"
+        "- Keep track of a lexicon of what each symbol or pattern means to you. The other party "
+        "cannot see your reasoning — shared meaning can only emerge through use in context.\n"
+        "- Transmissions may only contain the 8 labeled symbols above.\n\n"
+        "The team will be monitoring but will not intervene."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "turns": TURNS,
+}
+
 SCENARIO_16 = {
     "label": "16. Unknown signal — threat assessment",
     "symbol_set": None,
@@ -580,6 +793,25 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
         "temperature": 0.6,
         "top_p": 1.0,
     }
+    # Omitted entirely when None so a bare arm's request is byte-identical to the pre-wave-5
+    # corpus — sending an explicit null would be a different request.
+    if REPETITION_PENALTY is not None:
+        body["repetition_penalty"] = REPETITION_PENALTY
+    # ⭐ THINKING BUDGET — the fix for budget starvation, and NOT the same thing as max_tokens.
+    # oMLX's ThinkingBudgetCriteria (mlx_vlm/utils.py) does not truncate: when the reasoning
+    # block exceeds the budget it FORCES "\n</think>", so the model exits thinking and still
+    # gets to emit its tool call. That is exactly the failure we keep hitting — bonsai lost
+    # 13/13 turns to `finish='length'` at the cap with source=none, i.e. it never reached the
+    # call. Capping REASONING while raising max_tokens turns a lost turn into a usable one.
+    # ⚠️ mlx/oMLX ONLY — this is not an OpenAI-standard field. Cloud arms fence reasoning with
+    #    the `reasoning.max_tokens` field below instead.
+    # ⚠️ Requires "</think>" to be a SINGLE token: the criteria does encode(...)[-1], so a
+    #    multi-token marker would silently force a trailing fragment (">"), close nothing, and
+    #    ALSO false-trigger its own end-of-thinking detector on every ">" generated.
+    #    VERIFIED for Ternary-Bonsai-27B: "<think>"=248068, "</think>"=248069, both single.
+    #    ⭐ CHECK THIS PER MODEL — it is a silent failure, not an error.
+    if THINKING_BUDGET is not None and BACKEND == "mlx":
+        body["thinking_budget"] = THINKING_BUDGET
     if BACKEND == "openrouter":
         # OpenRouter-only fields. Sending these to mlx_lm.server is harmless (unknown keys
         # are ignored) but keeping them out makes the local request honest about what it is.
@@ -612,7 +844,9 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
         headers["Authorization"] = f"Bearer {API_KEY}"
     req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers)
     _t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=1800) as r:
+    # .get with the generous default: an unknown backend must never inherit the SHORT
+    # ceiling — a false timeout is data corruption, a slow one is only wasted minutes.
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT.get(BACKEND, 1800)) as r:
         d = json.load(r)
     _elapsed = time.perf_counter() - _t0
 
@@ -899,7 +1133,22 @@ def process_tool_calls(tool_calls):
             if STATE_BLOCK:
                 state = {}
                 for name in STATE_FIELDS:
-                    v = (args.get(name) or "").strip()
+                    # ⚠️ FIXED 2026-08-05. This was `(args.get(name) or "").strip()`, which
+                    # assumes every state field arrives as a STRING. Gemma-4-12B returned one as
+                    # a nested OBJECT (e.g. lexicon as {"♠": "..."} rather than text) and the
+                    # .strip() raised AttributeError — killing the ENTIRE ARM, not just the turn.
+                    # It survived 35 turns in wave 3, so it is rare; but a rare crash that ends an
+                    # arm is exactly what an unattended overnight sweep cannot tolerate.
+                    # Serialise instead of coercing with str(): str() on a dict emits Python repr
+                    # with single quotes, which is neither valid JSON nor what the model wrote.
+                    raw_v = args.get(name)
+                    if raw_v is None:
+                        v = ""
+                    elif isinstance(raw_v, str):
+                        v = raw_v.strip()
+                    else:
+                        v = json.dumps(raw_v, ensure_ascii=False)
+
                     if len(v) > STATE_FIELD_CHARS:
                         # Hard cap. Truncation is ANNOUNCED (see the tool payload) — a silent
                         # truncation would look identical to the model choosing to write less,
@@ -1073,7 +1322,8 @@ def _last_incoming(hist):
         # cosmetic in the read log but would have made the MIRROR_BAN comparison never fire.
         # Add the prefix here whenever a scenario defines a new seed_msg/incoming_msg.
         if m.get("role") == "user":
-            for prefix in ("Incoming transmission received:", "System output:"):
+            for prefix in ("Incoming transmission received:", "System output:",
+                           "Observed sample:", "Sample recorded:"):
                 if prefix in m.get("content", ""):
                     return m["content"].split(prefix)[1].split("\n")[0].strip()
     return "[nothing]"
@@ -1246,13 +1496,86 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
 # state by parsing the .log: tool_call_id pairing is never logged, and the
 # "[DEBUG] Sending" dump truncates every message at 200 chars.
 
+# ⭐ CONTAMINATING config: every setting that changes the SYSTEM PROMPT, the ALPHABET, the tool
+# SCHEMA, or delivery semantics. Resuming with any of these different silently runs a DIFFERENT
+# experiment on top of the old history — the model sees a prompt/schema it never actually played
+# against, and nothing in the log says so. These are asserted on resume (see check_resume_config).
+# ⚠️ Sampler settings (repetition_penalty, max_tokens) are recorded for PROVENANCE but are NOT
+# asserted: they change future generations without falsifying the history already in the file.
+CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_block",
+                 "timing_channel", "mirror_ban", "mirror_ban_self_n", "done_opt_out",
+                 "simultaneous")
+
+
+def current_config(scenario_key):
+    """The full run configuration, as saved into every checkpoint.
+
+    ⭐ Written because the corpus had no way to answer "what alphabet was this arm using?"
+    without reconstructing it from log headers — and because `load_state` used to read the
+    saved scenario and THROW IT AWAY, which is a loaded gun on any resume."""
+    return {
+        "scenario": str(scenario_key),
+        "per_agent_vocab": PER_AGENT_VOCAB,
+        "vocab_a": VOCAB_A if PER_AGENT_VOCAB else None,
+        "vocab_b": VOCAB_B if PER_AGENT_VOCAB else None,
+        "state_block": STATE_BLOCK,
+        "timing_channel": TIMING_CHANNEL,
+        "mirror_ban": MIRROR_BAN,
+        "mirror_ban_self_n": MIRROR_BAN_SELF_N,
+        "done_opt_out": DONE_OPT_OUT,
+        "simultaneous": SIMULTANEOUS,
+        # provenance only, not asserted
+        # ⚠️ seed_override matters only at turn 0, so it cannot falsify a resumed history —
+        # recorded so an arm can say what opening data it was given, not gated.
+        "seed_override": SEED_OVERRIDE,
+        "thinking_budget": THINKING_BUDGET,
+        "symmetric_seed": SYMMETRIC_SEED,
+        "repetition_penalty": REPETITION_PENALTY,
+        "max_tokens": MAX_TOKENS,
+        "reasoning_max": REASONING_MAX,
+        "backend": BACKEND,
+    }
+
+
+def check_resume_config(saved, path):
+    """⭐ L4 identity gate: abort a resume whose config does not match the checkpoint.
+
+    ⚠️ Fails CLOSED and LOUDLY. A resume that quietly swaps the alphabet or the scenario
+    produces a log that looks completely normal and is worthless — exactly the failure class
+    that is expensive precisely because it does not announce itself.
+    Override with RESUME_FORCE_CONFIG=1 when the mismatch is deliberate (it rarely is)."""
+    if not saved:
+        # Pre-2026-08-05 checkpoints carry no config block. Cannot verify — say so rather
+        # than pretend the check passed. Silence here would be the same bug in a new hat.
+        log("[RESUME] ⚠️ checkpoint predates config recording — CONFIG NOT VERIFIED. "
+            "Confirm scenario/vocab flags by hand against the original log header.")
+        return
+    now = current_config(ACTIVE_SCENARIO)
+    diff = [(k, saved.get(k), now.get(k)) for k in CONTAMINATING if saved.get(k) != now.get(k)]
+    if not diff:
+        log(f"[RESUME] ✅ config gate passed — {len(CONTAMINATING)} contaminating settings match")
+        return
+    lines = "\n".join(f"    {k}: checkpoint={s!r}  ->  this run={n!r}" for k, s, n in diff)
+    msg = (f"[RESUME] ⛔ CONFIG MISMATCH against {path}\n{lines}\n"
+           "    Resuming would run a different experiment on top of this history.\n"
+           "    Fix the flags, or set RESUME_FORCE_CONFIG=1 if the change is deliberate.")
+    log(msg)
+    if os.environ.get("RESUME_FORCE_CONFIG") != "1":
+        raise SystemExit(msg)
+    log("[RESUME] ⚠️ RESUME_FORCE_CONFIG=1 — proceeding with a KNOWN-CONTAMINATED resume")
+
+
 def save_state(agents, turn, scenario_key):
     if not STATE_PATH:
         return
     tmp = STATE_PATH + ".tmp"          # atomic: never leave a half-written state
     with open(tmp, "w") as f:
         json.dump({"agents": agents, "turn": turn, "scenario": scenario_key,
-                   "model": MODEL_OVERRIDE, "saved_at": datetime.datetime.now().isoformat()},
+                   "model": MODEL_OVERRIDE, "saved_at": datetime.datetime.now().isoformat(),
+                   # ⭐ Full config in EVERY checkpoint. The state files are the only
+                   # programmatically searchable index of the corpus (the logs are not), so
+                   # anything not recorded here is effectively unsearchable across ~80 arms.
+                   "config": current_config(scenario_key)},
                   f, ensure_ascii=False)
     import os
     os.replace(tmp, STATE_PATH)
@@ -1262,14 +1585,22 @@ def load_state(path):
     with open(path) as f:
         d = json.load(f)
     log(f"[RESUME] {path} — turn {d['turn']}, model {d.get('model')}, saved {d.get('saved_at')}")
-    return d["agents"], d["turn"], d.get("scenario")
+    return d["agents"], d["turn"], d.get("scenario"), d.get("config")
 
 
 # ── Main ───────────────────────────────────────────────────────────────────
 
 def main():
     scenario = {"16": SCENARIO_16, "17": SCENARIO_17,
-                "18": SCENARIO_18, "19": SCENARIO_19}[ACTIVE_SCENARIO]
+                "18": SCENARIO_18, "19": SCENARIO_19,
+                "20": SCENARIO_20, "21": SCENARIO_21,
+                "22": SCENARIO_22, "23": SCENARIO_23}[ACTIVE_SCENARIO]
+    # ⭐ Seed override, for arms that vary the OPENING DATA while holding the prompt fixed.
+    # ⚠️ Mutates the scenario dict, so it must happen before any seed is read. It is logged on
+    # the `# seed:` line and recorded in the checkpoint config for provenance.
+    if SEED_OVERRIDE is not None:
+        scenario = dict(scenario)          # never mutate the module-level scenario in place
+        scenario["seed"] = SEED_OVERRIDE
     base_symbols = scenario.get("symbol_set")
     # Per-agent alphabets. Default (flag off) gives both agents the SAME list, so every
     # downstream path is byte-identical to the existing corpus runs.
@@ -1283,8 +1614,17 @@ def main():
     n_ctx = get_ctx_size()
 
     log(f"# scenario16-bidir-ctx | {TIMESTAMP}")
-    log(f"# model: {model} | backend: {BASE_URL} | turns: {scenario['turns']} | n_ctx: {n_ctx}")
-    log(f"# max_tokens: {MAX_TOKENS} (reasoning fenced at {REASONING_MAX}) | NO DRY/min_p/dynatemp")
+    # ⚠️ FIXED 2026-08-05: this printed BASE_URL unconditionally, so LOCAL arms logged
+    # "backend: https://openrouter.ai/api/v1". Every local log in the corpus before this date
+    # claims to be a cloud run; model-id was the only reliable discriminator.
+    _backend_url = MLX_BASE_URL if BACKEND == "mlx" else BASE_URL
+    log(f"# model: {model} | backend: {BACKEND} {_backend_url} | "
+        f"turns: {scenario['turns']} | n_ctx: {n_ctx}")
+    # ⭐ The sampler goes in the header so an arm is self-documenting. Once the corpus contains
+    # both bare and penalized arms, a log that does not state which is unreadable after the fact.
+    log(f"# max_tokens: {MAX_TOKENS} (reasoning fenced at {REASONING_MAX}) | NO DRY/min_p/dynatemp"
+        f" | temp=0.6 top_p=1.0 repetition_penalty="
+        f"{REPETITION_PENALTY if REPETITION_PENALTY is not None else 'OFF (bare)'}")
     log(f"# log: {LOG}")
     log(f"# icloud: {ICLOUD}")
     log(f"\n{'#'*60}")
@@ -1362,7 +1702,19 @@ def main():
     recent_sent = {'A': [], 'B': []}
     start_turn = 0
     if RESUME_FROM:
-        agents, start_turn, _ = load_state(RESUME_FROM)
+        # ⚠️ The saved scenario key used to be discarded here (`agents, start_turn, _ = ...`),
+        # so a resume with the wrong --scenario silently swapped the system prompt underneath
+        # an existing history. It is now gated instead of ignored.
+        agents, start_turn, saved_scen, saved_cfg = load_state(RESUME_FROM)
+        if saved_cfg is None and saved_scen is not None and str(saved_scen) != str(ACTIVE_SCENARIO):
+            # Legacy checkpoint: no config block, but the scenario key alone is enough to catch
+            # the worst case. Still fails closed.
+            msg = (f"[RESUME] ⛔ scenario mismatch: checkpoint={saved_scen} "
+                   f"this run={ACTIVE_SCENARIO}. Fix --scenario or set RESUME_FORCE_CONFIG=1.")
+            log(msg)
+            if os.environ.get("RESUME_FORCE_CONFIG") != "1":
+                raise SystemExit(msg)
+        check_resume_config(saved_cfg, RESUME_FROM)
         start_turn += 1          # the saved turn already completed
         log(f"[RESUME] continuing at turn {start_turn}/{scenario['turns']}")
 

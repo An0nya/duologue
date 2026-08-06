@@ -98,7 +98,11 @@ D.N_CTX = model_ctx(model) if D.BACKEND == "openrouter" else 32768
 if pos(3): D.MAX_TOKENS = int(pos(3))
 if pos(4): D.REASONING_EFFORT = pos(4)   # unfences the thinking budget
 if pos(5):
-    for s in (D.SCENARIO_16, D.SCENARIO_17, D.SCENARIO_18, D.SCENARIO_19):
+    # ⚠️ ADD EVERY NEW SCENARIO HERE. A scenario missing from this tuple silently ignores the
+    # turns positional and runs the module default (200) — which on a metered cloud arm is a
+    # quiet 4x quota overrun that looks like a normal run. 22/23 added 2026-08-05.
+    for s in (D.SCENARIO_16, D.SCENARIO_17, D.SCENARIO_18, D.SCENARIO_19,
+              D.SCENARIO_20, D.SCENARIO_21, D.SCENARIO_22, D.SCENARIO_23):
         s["turns"] = int(pos(5))
 if "--scenario" in ARGV_FLAGS:
     D.ACTIVE_SCENARIO = str(ARGV_FLAGS["--scenario"])   # "18" immersive | "19" mechanical
@@ -110,6 +114,16 @@ if "--state-block" in ARGV_FLAGS:
     D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
 if "--no-logprobs" in ARGV_FLAGS:
     D.USE_LOGPROBS = False
+if "--thinking-budget" in ARGV_FLAGS:
+    # ⚠️ oMLX/mlx backend only; ignored on OpenRouter (which uses reasoning.max_tokens).
+    D.THINKING_BUDGET = int(ARGV_FLAGS["--thinking-budget"])
+if "--seed" in ARGV_FLAGS:
+    # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
+    # parser would take "♠" as the value and push the rest onto the positional stream.
+    D.SEED_OVERRIDE = str(ARGV_FLAGS["--seed"])
+if "--rep-penalty" in ARGV_FLAGS:
+    # ⚠️ Wave boundary — see the constant's note in duologue_or.py. 1.15 is the measured value.
+    D.REPETITION_PENALTY = float(ARGV_FLAGS["--rep-penalty"])
 if "--provider" in ARGV_FLAGS:
     D.PROVIDER_ORDER = [x.strip() for x in str(ARGV_FLAGS["--provider"]).split(",")]
     D.PROVIDER_ALLOW_FALLBACKS = False      # hard pin: fail rather than reroute
