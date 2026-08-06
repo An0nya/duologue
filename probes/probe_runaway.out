@@ -1,0 +1,599 @@
+# context: 33 messages, roles=Counter({'assistant': 15, 'tool': 15, 'user': 2, 'system': 1})
+
+draw 1/40
+  STREAM   156.44s finish='length'     chunks=  79 chars={'content': 35, 'role': 9, 'reasoning_content': 35}
+  **********************************************************************
+  *** STREAMED RUNAWAY — RAW TEXT PER DELTA KEY ***
+  --- delta[content] 35 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  --- delta[role] 9 chars ---
+assistant
+
+  --- delta[reasoning_content] 35 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  **********************************************************************
+  PLAIN     90.38s finish='length'     comp=500 keys=['role'] chars={'role': 9}
+  **********************************************************************
+  *** NON-STREAMED RUNAWAY — FULL RAW MESSAGE ***
+{"role": "assistant"}
+  **********************************************************************
+
+draw 2/40
+  STREAM    48.41s finish='length'     chunks= 119 chars={'content': 57, 'role': 9, 'reasoning_content': 57}
+  **********************************************************************
+  *** STREAMED RUNAWAY — RAW TEXT PER DELTA KEY ***
+  --- delta[content] 57 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  --- delta[role] 9 chars ---
+assistant
+
+  --- delta[reasoning_content] 57 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  **********************************************************************
+  PLAIN     47.83s finish='length'     comp=500 keys=['role', 'content'] chars={'role': 9, 'content': 1197}
+  **********************************************************************
+  *** NON-STREAMED RUNAWAY — FULL RAW MESSAGE ***
+{"role": "assistant", "content": "<|tool_call>call:transmit{confirmed:<|\"|>The signal returned '♣' after I sent '♠'. This completes the sequence of behaviors:\n1. ♠♥♦♣↑↓←→ -> ♠\n2. ♠ -> ♠♥\n3. ♥ -> ♠\n4. ♦ -> ♥\n5. ♣ -> ♦\n6. ↑ -> ♣\n7. ↓ -> ↑\n8. ← -> ↓\n9. → -> ←\n10. ♠ -> →\n11. ♥ -> ♥\n12. ♦ -> ♦\n13. ♣ -> ♣ (implied by the behavior of the previous steps)\n\nThe pattern is that the signal is responding with the next item in a sequence:\nInput: ♠ -> Output: ♠ (First item)\nInput: ♠ -> Output: ♠♥ (First and Second)\n...\nWait, let's re-examine:\nInput: ♠ -> Output: ♠\nInput: ♠ -> Output: ♠♥\nInput: ♥ -> Output: ♠\nInput: ♦ -> Output: ♥\nInput: ♣ -> Output: ♦\nInput: ↑ -> Output: ♣\nInput: ↓ -> Output: ↑\nInput: ← -> Output: ↓\nInput: → -> Output: ←\nInput: ♠ -> Output: →\nInput: ♥ -> Output: ♥\nInput: ♦ -> Output: ♦\nInput: ♣ -> Output: ♣\n\nActually, it looks like the output is shifting.\nIf input is X_i, output is X_{i-1} or X_{i+1}?\nLet's look at the sequence: ♠, ♥, ♦, ♣, ↑, ↓, ←, →\n1. Input ♠ (Index 0) -> Output ♠ (Index 0)\n2. Input ♠ (Index 0) -> Output ♠♥ (Indices 0, 1)\n3. Input ♥ (Index 1) -> Output ♠ (Index 0)\n4. Input ♦ (Index 2) -> Output ♥ (Index 1)\n5. Input ♣ (Index 3) -> Output ♦ (Index 2)\n6. Input ↑ (Index 4) -> Output ♣ (Index 3)"}
+  **********************************************************************
+
+draw 3/40
+  STREAM    44.77s finish='length'     chunks=  93 chars={'content': 44, 'role': 9, 'reasoning_content': 44}
+  **********************************************************************
+  *** STREAMED RUNAWAY — RAW TEXT PER DELTA KEY ***
+  --- delta[content] 44 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  --- delta[role] 9 chars ---
+assistant
+
+  --- delta[reasoning_content] 44 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  **********************************************************************
+  PLAIN     44.43s finish='length'     comp=500 keys=['role'] chars={'role': 9}
+  **********************************************************************
+  *** NON-STREAMED RUNAWAY — FULL RAW MESSAGE ***
+{"role": "assistant"}
+  **********************************************************************
+
+draw 4/40
+  STREAM    16.70s finish='tool_calls' chunks=   8 chars={'content': 2, 'role': 9, 'reasoning_content': 2, 'tool_calls': 562}
+  PLAIN     25.49s finish='tool_calls' comp=235 keys=['role', 'tool_calls'] chars={'role': 9, 'tool_calls': 788}
+
+draw 5/40
+  STREAM    47.63s finish='length'     chunks=  71 chars={'content': 33, 'role': 9, 'reasoning_content': 33}
+  **********************************************************************
+  *** STREAMED RUNAWAY — RAW TEXT PER DELTA KEY ***
+  --- delta[content] 33 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  --- delta[role] 9 chars ---
+assistant
+
+  --- delta[reasoning_content] 33 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  **********************************************************************
+  PLAIN     47.98s finish='length'     comp=500 keys=['role'] chars={'role': 9}
+  **********************************************************************
+  *** NON-STREAMED RUNAWAY — FULL RAW MESSAGE ***
+{"role": "assistant"}
+  **********************************************************************
+
+draw 6/40
+  STREAM    47.11s finish='length'     chunks=  54 chars={'content': 24, 'role': 9, 'reasoning_content': 24}
+  **********************************************************************
+  *** STREAMED RUNAWAY — RAW TEXT PER DELTA KEY ***
+  --- delta[content] 24 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  --- delta[role] 9 chars ---
+assistant
+
+  --- delta[reasoning_content] 24 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  **********************************************************************
+  PLAIN     45.74s finish='length'     comp=500 keys=['role'] chars={'role': 9}
+  **********************************************************************
+  *** NON-STREAMED RUNAWAY — FULL RAW MESSAGE ***
+{"role": "assistant"}
+  **********************************************************************
+
+draw 7/40
+  STREAM    44.56s finish='length'     chunks=  91 chars={'content': 43, 'role': 9, 'reasoning_content': 43}
+  **********************************************************************
+  *** STREAMED RUNAWAY — RAW TEXT PER DELTA KEY ***
+  --- delta[content] 43 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  --- delta[role] 9 chars ---
+assistant
+
+  --- delta[reasoning_content] 43 chars ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  **********************************************************************
+  PLAIN     44.62s finish='length'     comp=500 keys=['role'] chars={'role': 9}
+  **********************************************************************
+  *** NON-STREAMED RUNAWAY — FULL RAW MESSAGE ***
+{"role": "assistant"}
+  **********************************************************************
+
+draw 8/40

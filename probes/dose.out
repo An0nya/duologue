@@ -1,0 +1,87 @@
+# context: 33 msgs (same as all banked controls) | alphabet: ←↑→↓♠♣♥♦
+
+=== ARM control  (repetition_penalty=None), 20 draws
+   1/20:  48.67s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   2/20:  47.94s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   3/20:  48.12s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   4/20:  48.41s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   5/20:  48.24s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   6/20:  48.46s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   7/20:  48.43s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   8/20:  48.00s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   9/20:  48.12s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  10/20:  47.93s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  11/20:  48.01s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  12/20:  18.56s 'tool_calls' comp= 137  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  13/20:  47.87s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  14/20:  48.07s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  15/20:  26.08s 'tool_calls' comp= 228  ⛔ OFF-ALPHABET ['0', '1', '2', '3', '6', '9', '\\', 'u']
+  16/20:  47.86s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  17/20:  47.52s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  18/20:  19.32s 'tool_calls' comp= 151  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  19/20:  47.31s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  20/20:  40.04s 'tool_calls' comp= 403  ⛔ OFF-ALPHABET [' ', ',', '0', '1', '2', '3', '6', '9', '\\', 'u']
+  --> runaway 16/20 | degenerate 16 | transmissions 4 | OFF-ALPHABET 4
+
+=== ARM 1.10  (repetition_penalty=1.1), 20 draws
+   1/20:  47.50s 'length'     comp= 500  RUNAWAY (real text, 1191c)
+   2/20:  30.34s 'tool_calls' comp= 275  ⛔ OFF-ALPHABET ['1', '2', '6', '\\', 'u']
+   3/20:  18.82s 'tool_calls' comp= 137  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+   4/20:  18.98s 'tool_calls' comp= 144  ⛔ OFF-ALPHABET ['1', '2', '9', '\\', 'u']
+   5/20:  48.17s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+   6/20:  28.64s 'tool_calls' comp= 261  msg='♠' ✅
+   7/20:  19.82s 'tool_calls' comp= 154  ⛔ OFF-ALPHABET ['/', '0', '2', '5', '6', '<', '>', '\\', 'h', 'u']
+   8/20:  47.70s 'length'     comp= 500  RUNAWAY (real text, 1294c)
+   9/20:  28.78s 'tool_calls' comp= 259  ⛔ OFF-ALPHABET ['1', '2', '6', '\\', 'u']
+  10/20:  28.63s 'tool_calls' comp= 262  ⛔ OFF-ALPHABET [' ', ',', '0', '1', '2', '3', '6', '7', '9', '\\', 'u']
+  11/20:  16.20s 'tool_calls' comp= 112  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  12/20:  47.16s 'length'     comp= 500  RUNAWAY (real text, 1091c)
+  13/20:  24.65s 'tool_calls' comp= 219  ⛔ OFF-ALPHABET ['0', '1', '2', '3', '6', '9', '\\', 'u']
+  14/20:  30.67s 'tool_calls' comp= 295  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  15/20:  21.97s 'tool_calls' comp= 179  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  16/20:  21.64s 'tool_calls' comp= 184  ⛔ OFF-ALPHABET ['0', '1', '2', '3', '6', '9', '\\', 'u']
+  17/20:  46.27s 'length'     comp= 500  RUNAWAY (degenerate: whitespace/empty)
+  18/20:  17.18s 'tool_calls' comp= 130  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  19/20:  49.54s 'length'     comp= 500  RUNAWAY (real text, 1206c)
+  20/20:  47.20s 'length'     comp= 500  RUNAWAY (real text, 1238c)
+  --> runaway 7/20 | degenerate 2 | transmissions 13 | OFF-ALPHABET 12
+
+=== ARM 1.15  (repetition_penalty=1.15), 20 draws
+   1/20:  31.22s 'tool_calls' comp= 299  ⛔ OFF-ALPHABET ['1', '2', '3', '9', '\\', 'u']
+   2/20:  19.95s 'tool_calls' comp= 159  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+   3/20:  30.49s 'tool_calls' comp= 143  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+   4/20:  18.13s 'tool_calls' comp= 135  ⛔ OFF-ALPHABET ['1', '2', '3', '9', '\\', 'u']
+   5/20:  16.55s 'tool_calls' comp= 117  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+   6/20:  34.03s 'tool_calls' comp= 331  ⛔ OFF-ALPHABET [' ', ',', '0', '1', '2', '3', '6', '9', '\\', 'u']
+   7/20:  16.53s 'tool_calls' comp= 114  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+   8/20:  48.04s 'length'     comp= 500  RUNAWAY (real text, 833c)
+   9/20:  18.55s 'tool_calls' comp= 141  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  10/20:  22.00s 'tool_calls' comp= 184  ⛔ OFF-ALPHABET [' ', '0', '1', '2', '3', '6', '9', '\\', 'u']
+  11/20:  24.96s 'tool_calls' comp= 214  msg='♠♥♦♣↑↓←→' ✅
+  12/20:  48.27s 'length'     comp= 500  RUNAWAY (real text, 1087c)
+  13/20:  18.23s 'tool_calls' comp= 136  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  14/20:  28.13s 'tool_calls' comp= 259  msg='♠♥♦♣↑↓←→' ✅
+  15/20:  48.01s 'length'     comp= 500  RUNAWAY (real text, 1247c)
+  16/20:  18.67s 'tool_calls' comp= 132  ⛔ OFF-ALPHABET [' ', '0', '1', '2', '3', '6', '9', '\\', 'u']
+  17/20:  17.47s 'tool_calls' comp= 128  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  18/20:  17.38s 'tool_calls' comp= 126  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  19/20:  18.01s 'tool_calls' comp= 134  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  20/20:  19.78s 'tool_calls' comp= 147  ⛔ OFF-ALPHABET ['0', '2', '6', '\\', 'u']
+  --> runaway 3/20 | degenerate 0 | transmissions 17 | OFF-ALPHABET 15
+
+===== SUMMARY =====
+  arm         runaway  degenerate   sent  off-alphabet
+  control       16/20          16      4             4
+  1.10           7/20           2     13            12
+  1.15           3/20           0     17            15
+
+  banked for reference: no-penalty 6/7 (86%) · 1.05 11/20 (55%) · 1.15 3/20 (15%)
+
+  control transmissions: ['\\u2660', '\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192', '\\u2660', '\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192, \\u2660, \\u2661, \\u2662, \\u2663, \\u2191, \\u2193, \\u2192, \\u2192, \\u2660, \\u2661, \\u2662, \\u2663, \\u2660']
+  control ⛔ OFF-ALPHABET: [('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192', ['0', '1', '2', '3', '6', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192, \\u2660, \\u2661, \\u2662, \\u2663, \\u2191, \\u2193, \\u2192, \\u2192, \\u2660, \\u2661, \\u2662, \\u2663, \\u2660', [' ', ',', '0', '1', '2', '3', '6', '9', '\\', 'u'])]
+
+  1.10 transmissions: ['\\u2661', '\\u2660', '\\u2191', '♠', '\\u2660</h5>', '\\u2661', '\\u1270\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192, \\u2660', '\\u2660', '\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192', '\\u2660', '\\u2660', '\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192', '\\u2660']
+  1.10 ⛔ OFF-ALPHABET: [('\\u2661', ['1', '2', '6', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2191', ['1', '2', '9', '\\', 'u']), ('\\u2660</h5>', ['/', '0', '2', '5', '6', '<', '>', '\\', 'h', 'u']), ('\\u2661', ['1', '2', '6', '\\', 'u']), ('\\u1270\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192, \\u2660', [' ', ',', '0', '1', '2', '3', '6', '7', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192', ['0', '1', '2', '3', '6', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192', ['0', '1', '2', '3', '6', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u'])]
+
+  1.15 transmissions: ['\\u2193', '\\u2660', '\\u2660', '\\u2193', '\\u2660', '\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192, \\u2660', '\\u2660', '\\u2660', '\\u2660 \\u2193 \\u2192 \\u2192', '♠♥♦♣↑↓←→', '\\u2660', '♠♥♦♣↑↓←→', '\\u2660 \\u2193', '\\u2660', '\\u2660', '\\u2660', '\\u2660']
+  1.15 ⛔ OFF-ALPHABET: [('\\u2193', ['1', '2', '3', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2193', ['1', '2', '3', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660\\u2661\\u2662\\u2663\\u2191\\u2193\\u2192\\u2192, \\u2660', [' ', ',', '0', '1', '2', '3', '6', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660 \\u2193 \\u2192 \\u2192', [' ', '0', '1', '2', '3', '6', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660 \\u2193', [' ', '0', '1', '2', '3', '6', '9', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u']), ('\\u2660', ['0', '2', '6', '\\', 'u'])]

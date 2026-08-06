@@ -1,0 +1,34 @@
+# context: 33 messages (identical to the banked baseline)
+
+=== STAGE 0: is top_k honored? (top_k=1 => greedy => identical draws)
+  draw 1:  11.19s finish='length' comp=40 sig[:110]={"role": "assistant"}
+  draw 2:   9.91s finish='length' comp=40 sig[:110]={"role": "assistant"}
+  draw 3:  10.02s finish='length' comp=40 sig[:110]={"role": "assistant"}
+  ✅ GATE PASS — identical across 3 greedy draws; top_k is honored.
+
+=== TREATMENT: {'temperature': 1.0, 'top_p': 0.95, 'top_k': 64}  (20 draws, max_tokens=500)
+  draw  1/20:  47.51s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw  2/20:  48.22s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw  3/20:  13.65s finish='tool_calls' comp=  82 keys=['role', 'tool_calls']
+  draw  4/20:  17.78s finish='tool_calls' comp= 136 keys=['role', 'tool_calls']
+  draw  5/20:  45.29s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw  6/20:  13.81s finish='tool_calls' comp=  92 keys=['role', 'tool_calls']
+  draw  7/20:  44.56s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw  8/20:  44.50s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw  9/20:  44.48s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 10/20:  44.56s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 11/20:  44.56s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 12/20:  44.68s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 13/20:  44.81s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 14/20:  46.10s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 15/20:  45.86s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 16/20:  46.25s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 17/20:  46.02s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 18/20:  18.42s finish='tool_calls' comp= 142 keys=['role', 'tool_calls']
+  draw 19/20:  45.34s finish='length'     comp= 500 keys=['role']  <-- RUNAWAY, whitespace_only=False
+  draw 20/20:  16.85s finish='tool_calls' comp= 128 keys=['role', 'tool_calls']
+
+===== RESULT =====
+  CONTROL   temp 0.6 / top_p 1.0 / no top_k : 6/7 runaway (86%)
+  TREATMENT {'temperature': 1.0, 'top_p': 0.95, 'top_k': 64} : 15/20 runaway (75%)
+  finish breakdown: {'length': 15, 'tool_calls': 5}

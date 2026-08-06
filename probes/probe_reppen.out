@@ -1,0 +1,65 @@
+# deep context: 33 msgs (matches banked controls) | gate context: 5 msgs
+
+=== STAGE 0a: does the gate context produce TEXT, deterministically?
+  draw 1:   6.36s finish='tool_calls' comp=16 len(sig)=130 sig[:120]={"role": "assistant", "tool_calls": [{"function": {"arguments": "{\"message\": \"♠\"}", "name": "transmit"}, "type": "fu
+  draw 2:   6.22s finish='tool_calls' comp=16 len(sig)=130 sig[:120]={"role": "assistant", "tool_calls": [{"function": {"arguments": "{\"message\": \"♠\"}", "name": "transmit"}, "type": "fu
+  ✅ deterministic AND non-empty — a real baseline to compare against.
+
+=== STAGE 0b: is a penalty parameter HONORED? (greedy + extreme penalty must differ)
+  repetition_penalty   extreme=2.0 -> DIFFERENT ✅ honored   ( 8.15s, comp=37)
+  frequency_penalty    extreme=2.0 -> IDENTICAL ✖ ignored   ( 6.22s, comp=16)
+  presence_penalty     extreme=2.0 -> IDENTICAL ✖ ignored   ( 6.23s, comp=16)
+  repeat_penalty       extreme=2.0 -> IDENTICAL ✖ ignored   ( 6.22s, comp=16)
+
+  ⇒ using 'repetition_penalty' (honored: ['repetition_penalty'])
+
+=== TREATMENT: harness sampler (temp 0.6 / top_p 1.0) + repetition_penalty=1.05, 20 draws, deep context
+  draw  1/20:  46.28s finish='length'     comp= 500 EMPTY
+  draw  2/20:  18.18s finish='tool_calls' comp= 144 EMPTY
+  draw  3/20:  46.39s finish='length'     comp= 500 EMPTY
+  draw  4/20:  46.22s finish='length'     comp= 500 EMPTY
+  draw  5/20:  15.66s finish='tool_calls' comp= 111 EMPTY
+  draw  6/20:  19.14s finish='tool_calls' comp= 156 EMPTY
+  draw  7/20:  46.65s finish='length'     comp= 500 EMPTY
+  draw  8/20:  17.40s finish='tool_calls' comp= 128 EMPTY
+  draw  9/20:  47.62s finish='length'     comp= 500 EMPTY
+  draw 10/20:  17.77s finish='tool_calls' comp= 134 EMPTY
+  draw 11/20:  39.92s finish='tool_calls' comp= 410 EMPTY
+  draw 12/20:  18.47s finish='tool_calls' comp= 141 EMPTY
+  draw 13/20:  18.92s finish='tool_calls' comp= 148 EMPTY
+  draw 14/20:  46.65s finish='length'     comp= 500 EMPTY
+  draw 15/20:  48.07s finish='length'     comp= 500 EMPTY
+  draw 16/20:  17.74s finish='tool_calls' comp= 132 EMPTY
+  draw 17/20:  47.74s finish='length'     comp= 500 EMPTY
+  draw 18/20:  47.48s finish='length'     comp= 500 TEXT(1249c)
+  draw 19/20:  47.05s finish='length'     comp= 500 EMPTY
+  draw 20/20:  47.60s finish='length'     comp= 500 EMPTY
+  --> repetition_penalty=1.05: 11/20 runaway (55%)   {'length': 11, 'tool_calls': 9}
+
+=== TREATMENT: harness sampler (temp 0.6 / top_p 1.0) + repetition_penalty=1.15, 20 draws, deep context
+  draw  1/20:  17.77s finish='tool_calls' comp= 127 EMPTY
+  draw  2/20:  23.65s finish='tool_calls' comp= 204 EMPTY
+  draw  3/20:  17.18s finish='tool_calls' comp= 124 EMPTY
+  draw  4/20:  18.77s finish='tool_calls' comp= 146 EMPTY
+  draw  5/20:  18.06s finish='tool_calls' comp= 139 EMPTY
+  draw  6/20:  18.26s finish='tool_calls' comp= 139 EMPTY
+  draw  7/20:  46.90s finish='length'     comp= 500 TEXT(1191c)
+  draw  8/20:  18.71s finish='tool_calls' comp= 144 EMPTY
+  draw  9/20:  17.52s finish='tool_calls' comp= 130 EMPTY
+  draw 10/20:  17.10s finish='tool_calls' comp= 125 EMPTY
+  draw 11/20:  17.69s finish='tool_calls' comp= 133 EMPTY
+  draw 12/20:  26.49s finish='tool_calls' comp= 239 EMPTY
+  draw 13/20:  14.61s finish='tool_calls' comp=  92 EMPTY
+  draw 14/20:  48.23s finish='length'     comp= 500 TEXT(1153c)
+  draw 15/20:  20.41s finish='tool_calls' comp= 161 EMPTY
+  draw 16/20:  23.15s finish='tool_calls' comp= 193 EMPTY
+  draw 17/20:  48.18s finish='length'     comp= 500 TEXT(1205c)
+  draw 18/20:  28.03s finish='tool_calls' comp= 253 EMPTY
+  draw 19/20:  27.67s finish='tool_calls' comp= 251 EMPTY
+  draw 20/20:  17.60s finish='tool_calls' comp= 127 EMPTY
+  --> repetition_penalty=1.15: 3/20 runaway (15%)   {'tool_calls': 17, 'length': 3}
+
+===== COMPARISON =====
+  CONTROL temp 0.6, no penalty          : 6/7   runaway (86%)
+  CONTROL author samplers, no penalty   : 15/20 runaway (75%)
+  (treatment rates printed above)
