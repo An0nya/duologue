@@ -80,16 +80,16 @@ def get_model_name():
         return "local"
 
 def get_ctx_size():
-    """Fetch actual server context window from /slots. Falls back to 4096."""
+    """Fetch actual server context window from /slots. Falls back to 32768."""
     try:
         req = urllib.request.Request(f"http://localhost:{PORT}/slots")
         with urllib.request.urlopen(req, timeout=5) as r:
             slots = json.load(r)
         if slots:
-            return slots[0].get("n_ctx", 4096)
+            return slots[0].get("n_ctx", 32768)
     except Exception:
         pass
-    return 4096
+    return 32768
 
 # ── Schema / scenario ──────────────────────────────────────────────────────
 
@@ -277,11 +277,11 @@ def ask_with_tool(messages, model="local", max_tokens=4000):
         "temperature": 0.6,
         "top_k": 0,
         "top_p": 1.0,
-        "min_p": 0.02,
+        "min_p": 0.05,
         "dry_multiplier": 0.8,
         "dry_base": 1.75,
         "dry_allowed_length": 2,
-        "dynatemp_range": 0.4,
+        "dynatemp_range": 0.2,
         "logprobs": True
     }).encode()
     req = urllib.request.Request(
@@ -373,6 +373,7 @@ def ask_with_tool(messages, model="local", max_tokens=4000):
 
 def _turn_summary(label, agent, usage, n_ctx):
     """Two-line end-of-turn digest for context and token state."""
+    usage = usage or {}
     toks = agent["completion_tokens"]
     comp  = usage.get("completion_tokens", 0)
     prompt = usage.get("prompt_tokens", 0)
