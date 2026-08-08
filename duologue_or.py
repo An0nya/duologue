@@ -2094,6 +2094,11 @@ def current_config(scenario_key):
         "max_tokens": MAX_TOKENS,
         "reasoning_max": REASONING_MAX,
         "backend": BACKEND,
+        # ⚠️ Added 2026-08-08: a PAID arm had no record of which provider served it, so cost and
+        # behaviour could not be attributed afterwards. Not in CONTAMINATING — routing does not
+        # falsify the history — but it must be recorded.
+        "provider_order": PROVIDER_ORDER,
+        "provider_allow_fallbacks": PROVIDER_ALLOW_FALLBACKS,
     }
 
 
