@@ -305,6 +305,22 @@ PREDICT_FEEDBACK = False
 # tell the difference (both arrive as [silence]) and that is correct — but the sender must.
 # Statuses: "listening" (deliberate) vs "channel_error"/"rejected" (failure). Never overlap them.
 LISTEN_MODE = False
+# ⭐ LISTEN_PRIME — open each agent's history with a SYNTHETIC LISTEN instead of a user message.
+# ⚠️⚠️ THE PROBLEM IT FIXES: first contact is the ONE turn delivered as a `user` message, because
+# `inject_incoming_signal` has no tool message to stamp yet. Every later turn arrives inside a tool
+# result. So the transcript changes shape exactly once, at the start, and weak models read the
+# opening as "the user is talking to me" and never fully re-frame.
+# ⭐ WHY A SYNTHETIC ASSISTANT TURN IS HONEST HERE, AND WAS NOT BEFORE: the fabricated call is a
+# LISTEN — an empty message. It transmits NOTHING. We are not putting words in the agent's mouth or
+# inventing a transmission it never made; we are staging the act of switching the receiver on.
+# ⚠️ Requires LISTEN_MODE semantics for the empty message to be legal. Content is left EMPTY —
+# never write synthetic reasoning, it would contaminate the agent's own voice from turn 0.
+LISTEN_PRIME = False
+# ⭐ DONE_DECLARED — agent label -> True once it has declared the exchange concluded.
+# ⚠️⚠️ FIXES THE HALF-BUILT OPT-OUT. `done_state` was counted and NEVER CONSULTED, so FORCE_RETRY
+# still compelled a transmission on every later turn from an agent that had explicitly stopped.
+# That is why the feature "only caused trouble" and has been off since it was built.
+DONE_DECLARED = {}
 # ⭐ DELAY_CONTROL — an explicit `delay_ms` parameter on transmit, reported to the PARTNER as the
 # channel latency. Replaces the reasoning-length-derived value when on.
 # ⚠️ WHY EXPLICIT RATHER THAN IMPLICIT (Anya, 2026-08-08): the implicit channel is latency =
@@ -1646,7 +1662,7 @@ def _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_toke
     output and builds on it — exactly the contamination in §29/§32 of the failure doc."""
     rc2, hist_content2, tool_calls2, _, _lc, failed2, usage2 = _call_agent(  # failed2: None | "transport"
         hist, label, model=model, level=level, completion_tokens=completion_tokens,
-        force_tool=FORCE_RETRY)
+        force_tool=(FORCE_RETRY and not DONE_DECLARED.get(label)))
     log(f"[response {label} retry]{' [FORCED]' if FORCE_RETRY else ''}\n{hist_content2}\n")
 
     if failed2 or not tool_calls2:
@@ -1946,7 +1962,7 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # changes DELIVERY SEMANTICS
                  "incoming_as_user",
                  # all three change the SCHEMA or delivery semantics
-                 "listen_mode", "delay_control", "predict_feedback",
+                 "listen_mode", "listen_prime", "delay_control", "predict_feedback",
                  # ⚠️ predict_mode adds a REQUIRED `expect` field to the tool schema, so resuming
                  # without the flag hands the model a different contract. Same class as the
                  # tool_desc_mode gap; missed on the first pass because only the FEEDBACK variant
@@ -1986,6 +2002,7 @@ def current_config(scenario_key):
         "predict_mode": PREDICT_MODE,
         "predict_feedback": PREDICT_FEEDBACK,
         "listen_mode": LISTEN_MODE,
+        "listen_prime": LISTEN_PRIME,
         "delay_control": DELAY_CONTROL,
         "system_b": ACTIVE_HAS_SYSTEM_B,
         "thinking_budget": THINKING_BUDGET,
@@ -2175,7 +2192,27 @@ def main():
 
     seed_msg = _seed_for("A")
 
-    hist_a = [{"role": "system", "content": _sys_for("A")},
+    def _primed(ag, incoming):
+        """Open a history with a synthetic LISTEN + tool result carrying the first signal.
+        Shape: [system, assistant(tool_call: transmit with empty message), tool(status listening)]
+        — identical in structure to every subsequent turn, so the transcript never changes shape."""
+        args = {"message": ""}
+        if STATE_BLOCK:
+            args.update({k: "" for k in STATE_FIELDS})
+        if PREDICT_MODE:
+            args["expect"] = ""
+        tc = [{"id": "call_prime", "type": "function",
+               "function": {"name": "transmit", "arguments": json.dumps(args, ensure_ascii=False)}}]
+        return [{"role": "system", "content": _sys_for(ag)},
+                {"role": "assistant", "content": "", "tool_calls": tc},
+                {"role": "tool", "tool_call_id": "call_prime",
+                 "content": json.dumps({"status": "listening", "sent": "",
+                                        "note": ("Receiver active. Nothing has been transmitted "
+                                                 "from this station yet."),
+                                        "incoming_signal": incoming}, ensure_ascii=False)}]
+
+    hist_a = _primed("A", scenario["seed"]) if LISTEN_PRIME else [
+              {"role": "system", "content": _sys_for("A")},
               {"role": "user",   "content": seed_msg}]
     # ⚠️ SYMMETRIC SEED (experiment 7, enabled 2026-08-03). B used to start as [system]
     # ONLY — no seed at all — and its first user message was manufactured from whatever A
@@ -2191,9 +2228,14 @@ def main():
     # B still receives A's first transmission: its history has no TOOL message yet, so
     # inject_incoming_signal() fails and the first-contact fallback appends it as a second
     # user message. Verified, not assumed — see the turn-1 message array in the smoke log.
-    hist_b = [{"role": "system", "content": _sys_for("B")},
-              {"role": "user",   "content": _seed_for("B")}] if SYMMETRIC_SEED else \
-             [{"role": "system", "content": _sys_for("B")}]
+    if LISTEN_PRIME:
+        # ⚠️ Asymmetric-seed mode gives B no opening signal; prime it with an empty receiver so the
+        # SHAPE still matches, and B's first real input still arrives via the normal tool path.
+        hist_b = _primed("B", scenario["seed"] if SYMMETRIC_SEED else None)
+    else:
+        hist_b = [{"role": "system", "content": _sys_for("B")},
+                  {"role": "user",   "content": _seed_for("B")}] if SYMMETRIC_SEED else \
+                 [{"role": "system", "content": _sys_for("B")}]
 
     agents = {
         "A": {
@@ -2278,12 +2320,14 @@ def main():
                     f"wellformed={wellformed}")
 
         if failure_kind == "done":
+            DONE_DECLARED[current] = True
             done_state[current] = done_state.get(current, 0) + 1
             if reengaged.get(current):
                 log(f"[DONE] {current} has now declared done {done_state[current]}x "
                     f"(re-engaged {reengaged[current]}x in between)")
             reengaged.setdefault(current, 0)
         elif reply and done_state.get(current):
+            DONE_DECLARED[current] = False   # transmitted again → forcing is legitimate once more
             # ⭐ The measurement the opt-out exists for: an agent that declared the exchange
             # over has started transmitting again. §33 showed a model declaring "done" eight
             # times in 25 turns and resuming every time — this counts it directly.

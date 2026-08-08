@@ -146,6 +146,30 @@ if "--seed" in ARGV_FLAGS:
     # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
     # parser would take "♠" as the value and push the rest onto the positional stream.
     D.SEED_OVERRIDE = str(ARGV_FLAGS["--seed"])
+if "--v3" in ARGV_FLAGS:
+    # ⭐ THE v3 BASELINE (2026-08-08). Every arm before this tested ONE new feature against a build
+    # that still spontaneously produced errors and agent confusion. This is the agreed
+    # known-good set, so future features are measured against a clean harness instead of a noisy one.
+    #   state block      — lexicon/confirmed/open/sent; the corpus baseline since ~08-06
+    #   timing channel   — ditto
+    #   silent resample  — rung 1: a recoverable tool-call failure never enters the transcript
+    #   listen + prime   — silence is a legal MOVE, and the transcript never changes shape
+    #   done opt-out     — legal stop, now that declaring done actually suppresses forcing
+    #   FORCE_RETRY OFF  — ⚠️ it manufactured 47/48 whitespace payloads and the §29/§32 false
+    #                      causality, and it is applied ONLY to cloud models (--mlx disables it),
+    #                      i.e. exactly where it is not needed.
+    D.STATE_BLOCK = True
+    D.TIMING_CHANNEL = True
+    D.SILENT_RESAMPLE = True
+    D.LISTEN_MODE = True
+    D.LISTEN_PRIME = True
+    D.DONE_OPT_OUT = True
+    D.FORCE_RETRY = False
+if "--listen-prime" in ARGV_FLAGS:
+    # Opens each history with a synthetic LISTEN (empty message = transmits nothing) instead of a
+    # user message, so the transcript never changes shape. Implies --listen.
+    D.LISTEN_PRIME = True
+    D.LISTEN_MODE = True
 if "--listen" in ARGV_FLAGS:
     # ⚠️ Makes `message` optional: an empty message is a deliberate LISTEN, returned to the sender
     # with status "listening" so it can never be confused with a failed tool call.
