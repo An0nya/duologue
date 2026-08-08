@@ -1946,7 +1946,12 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # changes DELIVERY SEMANTICS
                  "incoming_as_user",
                  # all three change the SCHEMA or delivery semantics
-                 "listen_mode", "delay_control", "predict_feedback")
+                 "listen_mode", "delay_control", "predict_feedback",
+                 # ⚠️ predict_mode adds a REQUIRED `expect` field to the tool schema, so resuming
+                 # without the flag hands the model a different contract. Same class as the
+                 # tool_desc_mode gap; missed on the first pass because only the FEEDBACK variant
+                 # was listed.
+                 "predict_mode")
 
 
 def current_config(scenario_key):
