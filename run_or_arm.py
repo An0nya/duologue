@@ -102,7 +102,8 @@ if pos(5):
     # turns positional and runs the module default (200) — which on a metered cloud arm is a
     # quiet 4x quota overrun that looks like a normal run. 22/23 added 2026-08-05.
     for s in (D.SCENARIO_16, D.SCENARIO_17, D.SCENARIO_18, D.SCENARIO_19,
-              D.SCENARIO_20, D.SCENARIO_21, D.SCENARIO_22, D.SCENARIO_23):
+              D.SCENARIO_20, D.SCENARIO_21, D.SCENARIO_22, D.SCENARIO_23,
+              D.SCENARIO_24):   # 24 added 2026-08-07 — see the warning above
         s["turns"] = int(pos(5))
 if "--scenario" in ARGV_FLAGS:
     D.ACTIVE_SCENARIO = str(ARGV_FLAGS["--scenario"])   # "18" immersive | "19" mechanical
@@ -145,6 +146,10 @@ if "--seed" in ARGV_FLAGS:
     # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
     # parser would take "♠" as the value and push the rest onto the positional stream.
     D.SEED_OVERRIDE = str(ARGV_FLAGS["--seed"])
+if "--drop-symbol-rule" in ARGV_FLAGS:
+    # ⚠️ Removes the system prompt's 8-symbol prohibition. Pair with --tool-desc silent to remove
+    # BOTH statements; either alone leaves the constraint stated once (that was w15's null).
+    D.DROP_SYMBOL_RULE = True
 if "--tool-desc" in ARGV_FLAGS:
     # ⭐ Tool-contract wording condition: control|silent|validated|delivery (see TOOL_DESCS).
     # ⚠️ The shipped default is FALSE in two places — it forbids whitespace the validator allows,

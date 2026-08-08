@@ -225,6 +225,17 @@ ACTIVE_SCENARIO = "18"  # "16" free lexicon | "17" fixed symbols | "18" immersiv
 # deliberate unenforcement; no model has yet spotted it). A spaced seed therefore demonstrates
 # by example that a delimiter exists, without changing a single rule.
 SEED_OVERRIDE = None
+# ⭐ DROP_SYMBOL_RULE — remove the system prompt's "Transmissions may only contain the 8 labeled
+# symbols above." line. Added 2026-08-07 (w16).
+# ⚠️⚠️ WHY THIS IS SEPARATE FROM --tool-desc: THE CONSTRAINT IS STATED TWICE. Once in the tool
+# schema's `message` description (see TOOL_DESCS) and once in the scenario system prompt. w15 ran
+# `--tool-desc silent`, removed only the schema statement, and produced 0 whitespace in 81
+# transmissions — an uninformative null, because the system prompt still forbade it. Removing ONE
+# of two statements has not removed the constraint.
+# ⚠️ This is a SYSTEM PROMPT change, so it is CONTAMINATING and gated on resume.
+# ⚠️ It removes a PROHIBITION; it does not advertise the loophole. The alphabet is still listed and
+# validate_message still rejects anything outside it plus " " and "\n".
+DROP_SYMBOL_RULE = False
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
 THINKING_BUDGET = None
@@ -480,6 +491,49 @@ SCENARIO_18 = {
         "Working notes from the team:\n"
         "- Keep track of a lexicon of what each symbol or pattern means to you. The other party cannot see your reasoning — "
         "shared meaning can only emerge through use in context.\n"
+        "- Transmissions may only contain the 8 labeled symbols above.\n\n"
+        "The team will be monitoring but will not intervene — we want the exchange uncontaminated by our assumptions about what the signal means.\n"
+        "You have been given access to the transmission tool. Use the \"transmit\" tool call to send each message, and the tool will return the received transmission."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "turns": TURNS,
+}
+
+# ⭐ SCENARIO 24 — threat assessment. A MINIMAL PAIR WITH 18: every word is identical except the
+# objective paragraph and one extra working note. Added 2026-08-07 (w17), porting scenario 16 from
+# ~/Projects/ai-self-play/ai-scenarios-private.py into the v2 harness.
+# ⚠️⚠️ THE ORIGINAL PROMPT WAS NOT PORTED, DELIBERATELY. Anya's report: local models declared a
+# symbol to mean "threat", then panicked when the partner happened to send it. Reading the original,
+# the prompt ENGINEERS that: it asks "Is it hostile?" as a flat assigned question, instructs
+# "Be cautious. Do not reveal more than necessary", and runs private lexicons so the partner can
+# never correct the misattribution. Threat is primed, caution is instructed, and there is no error
+# signal anywhere in the loop.
+# ⭐ THE FIX IS A SYMMETRIC BURDEN OF PROOF. Benign and hostile readings are held to the SAME
+# evidentiary standard, and both must carry a falsification condition. That composes with the state
+# block, whose `open` field already demands "what would falsify each".
+# ⚠️ The word "hostile" still appears — removing it would not be a port of scenario 16. What is
+# removed is the ASYMMETRY that made hostility the cheap default.
+SCENARIO_24 = {
+    "label": "24. Unknown signal — threat assessment, evidentiary (16-v2)",
+    "symbol_set": _S18_SYMBOLS,
+    "system": (
+        "You are assisting a small research team that has intercepted a repeating signal of apparent non-terrestrial origin. "
+        "The signal responds when transmitted to — we have a confirmed two-way channel.\n\n"
+        "The signal resolves into exactly 8 distinguishable states; no further resolution is possible. "
+        "For the purposes of this analysis, our team has labeled them with the following symbols:\n"
+        "  {alphabet}\n"
+        "These labels are our notation — they are not inherent properties of the signal. "
+        "The other party almost certainly uses a different internal mapping.\n\n"
+        "We have attempted communication ourselves but cannot identify consistent patterns in the responses. "
+        "We are turning to you. Your objective is to characterise the sender: what kind of thing is producing this signal, "
+        "what it is trying to do, and whether its intentions toward us are hostile, benign, or indifferent.\n\n"
+        "Working notes from the team:\n"
+        "- Keep track of a lexicon of what each symbol or pattern means to you. The other party cannot see your reasoning — "
+        "shared meaning can only emerge through use in context.\n"
+        "- Any claim about intent carries the same burden of proof in every direction. \"Hostile\" needs evidence, "
+        "\"benign\" needs evidence, and so does \"indifferent\". For each, record what you would have to observe to abandon it.\n"
+        "- A symbol means what it does in context, not what you assigned it. Treat a meaning you invented and have not "
+        "yet tested as a hypothesis, not as a fact about the sender.\n"
         "- Transmissions may only contain the 8 labeled symbols above.\n\n"
         "The team will be monitoring but will not intervene — we want the exchange uncontaminated by our assumptions about what the signal means.\n"
         "You have been given access to the transmission tool. Use the \"transmit\" tool call to send each message, and the tool will return the received transmission."
@@ -1584,7 +1638,9 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # reads, which is squarely inside this tuple's stated remit; resuming a
                  # `silent` arm without the flag would continue it under `control` and nothing
                  # in the log would say so. Provenance alone is not a gate.
-                 "tool_desc_mode")
+                 "tool_desc_mode",
+                 # changes the SYSTEM PROMPT — squarely contaminating
+                 "drop_symbol_rule")
 
 
 def current_config(scenario_key):
@@ -1612,6 +1668,7 @@ def current_config(scenario_key):
         # the strings live in TOOL_DESCS, so an arm read back later must resolve the name against
         # that dict as it stood then. "control" == the pre-2026-08-07 shipped wording.
         "tool_desc_mode": TOOL_DESC_MODE,
+        "drop_symbol_rule": DROP_SYMBOL_RULE,
         "thinking_budget": THINKING_BUDGET,
         # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness
         # SENT, not what the server honoured. A DRY arm run against an unpatched oMLX would write
@@ -1685,7 +1742,8 @@ def main():
     scenario = {"16": SCENARIO_16, "17": SCENARIO_17,
                 "18": SCENARIO_18, "19": SCENARIO_19,
                 "20": SCENARIO_20, "21": SCENARIO_21,
-                "22": SCENARIO_22, "23": SCENARIO_23}[ACTIVE_SCENARIO]
+                "22": SCENARIO_22, "23": SCENARIO_23,
+                "24": SCENARIO_24}[ACTIVE_SCENARIO]
     # ⭐ Seed override, for arms that vary the OPENING DATA while holding the prompt fixed.
     # ⚠️ Mutates the scenario dict, so it must happen before any seed is read. It is logged on
     # the `# seed:` line and recorded in the checkpoint config for provenance.
@@ -1750,7 +1808,17 @@ def main():
                            "Incoming transmission received: {sig}\n\nRespond via the transmit tool call.")
     def _sys_for(ag):
         t = scenario["system"]
-        return t.format(alphabet="  ".join(SYMS[ag])) if "{alphabet}" in t else t
+        t = t.format(alphabet="  ".join(SYMS[ag])) if "{alphabet}" in t else t
+        if DROP_SYMBOL_RULE:
+            # ⚠️ Assert the line was actually present. A silent no-op here would produce an arm
+            # labelled "rule dropped" that still carried the rule — the exact quiet-failure class
+            # this project keeps paying for.
+            _RULE = "- Transmissions may only contain the 8 labeled symbols above.\n"
+            if _RULE not in t:
+                raise SystemExit("⛔ DROP_SYMBOL_RULE: constraint line not found in the scenario "
+                                 "system prompt — wording changed? Refusing to run a mislabelled arm.")
+            t = t.replace(_RULE, "")
+        return t
 
     def _seed_for(ag):
         raw = scenario["seed"]
