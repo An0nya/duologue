@@ -2093,6 +2093,12 @@ def current_config(scenario_key):
         "repetition_penalty": REPETITION_PENALTY,
         "max_tokens": MAX_TOKENS,
         "reasoning_max": REASONING_MAX,
+        # ⚠️ Added 2026-08-08. `reasoning_effort` was passed on the command line, printed in the log
+        # header, and NEVER recorded — so an arm run at effort=high was indistinguishable from a
+        # default one in the checkpoint. ⚠️ It also SUPPRESSES reasoning_max (effort sends only
+        # reasoning.effort, leaving the budget unfenced), so its absence made the recorded
+        # reasoning_max actively misleading.
+        "reasoning_effort": REASONING_EFFORT,
         "backend": BACKEND,
         # ⚠️ Added 2026-08-08: a PAID arm had no record of which provider served it, so cost and
         # behaviour could not be attributed afterwards. Not in CONTAMINATING — routing does not
