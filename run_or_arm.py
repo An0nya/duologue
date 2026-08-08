@@ -146,6 +146,17 @@ if "--seed" in ARGV_FLAGS:
     # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
     # parser would take "♠" as the value and push the rest onto the positional stream.
     D.SEED_OVERRIDE = str(ARGV_FLAGS["--seed"])
+if "--listen" in ARGV_FLAGS:
+    # ⚠️ Makes `message` optional: an empty message is a deliberate LISTEN, returned to the sender
+    # with status "listening" so it can never be confused with a failed tool call.
+    D.LISTEN_MODE = True
+if "--delay-control" in ARGV_FLAGS:
+    # ⚠️ Explicit delay_ms REPLACES the reasoning-length-derived latency. Changes the question from
+    # "do they discover a side channel" to "do they use one when handed it".
+    D.DELAY_CONTROL = True
+if "--predict-feedback" in ARGV_FLAGS:
+    D.PREDICT_MODE = True          # feedback implies the mechanism
+    D.PREDICT_FEEDBACK = True
 if "--predict" in ARGV_FLAGS:
     # ⭐ Adds a PRIVATE `expect` field to transmit and scores it against what the partner actually
     # sends next. The corpus's first objective measure — mirroring cannot score on it.

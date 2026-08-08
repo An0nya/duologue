@@ -290,7 +290,33 @@ SILENT_RESAMPLE = False
 # ⚠️ `expect` is NEVER transmitted and never appears in the partner's context — verify that in any
 # arm before trusting the score, because a leak would make this measure nothing.
 PREDICT_MODE = False
+# ⭐ PREDICT_FEEDBACK — replay the agent's OWN logged expectation next to what actually arrived.
+# ⚠️ IN-UNIVERSE FRAMING IS DELIBERATE AND NARROW. The scenario promises "the team will be
+# monitoring but will not intervene", so no evaluative language: no "correct", no score, and
+# ⭐ NO RUNNING TALLY — a visible cumulative accuracy becomes an optimisation target (Goodhart) and
+# would change behaviour far more than the error signal itself. The array compares a logged value
+# against a recorded one; the agent draws its own conclusion.
+# ⚠️⚠️ This is the FIRST time the harness ever tells an agent it was wrong about anything. An arm
+# with this on is NOT comparable to any prior arm.
+PREDICT_FEEDBACK = False
+# ⭐ LISTEN_MODE — `message` becomes optional on transmit, so an agent may receive without sending.
+# ⚠️⚠️ ANYA'S REQUIREMENT: deliberate silence MUST be distinguishable FROM A FAILED TOOL CALL, to
+# the silent agent, so it can course-correct if it actually botched the call. The partner cannot
+# tell the difference (both arrive as [silence]) and that is correct — but the sender must.
+# Statuses: "listening" (deliberate) vs "channel_error"/"rejected" (failure). Never overlap them.
+LISTEN_MODE = False
+# ⭐ DELAY_CONTROL — an explicit `delay_ms` parameter on transmit, reported to the PARTNER as the
+# channel latency. Replaces the reasoning-length-derived value when on.
+# ⚠️ WHY EXPLICIT RATHER THAN IMPLICIT (Anya, 2026-08-08): the implicit channel is latency =
+# reasoning tokens x 20ms, and asking a model to modulate that asks it to precisely control the
+# thing it controls WORST. "It's like telling a human having an anxiety attack to calm down."
+# ⚠️ COST, STATED: this CHANGES THE QUESTION from "do they discover a side channel" (asked ~70
+# times across the corpus, answered no every time) to "do they exploit a second channel when
+# handed one". Different result. Worth it because the first question is exhausted.
+DELAY_CONTROL = False
+DELAY_MAX_MS = 60000
 LAST_EXPECT = {}     # agent label -> what it said the partner would send next
+LAST_DELAY = {}      # agent label -> delay_ms it requested this turn (DELAY_CONTROL)
 PREDICTIONS = []     # [{turn, predictor, expected, actual, exact, first, symbol_acc}]
 # Set in main() from the active scenario; provenance only (records whether B ran a different
 # system prompt). ⚠️ It IS in CONTAMINATING via the scenario key itself.
@@ -474,7 +500,8 @@ def tool_schema():
     State fields are `required`, which composes with FORCE_RETRY: a forced call must
     populate every one of them, so the state cannot be quietly skipped on the turns where
     the model is struggling — which are exactly the turns we most want it recorded."""
-    if not (STATE_BLOCK or DONE_OPT_OUT or PREDICT_MODE or TOOL_DESC_MODE != "control"):
+    if not (STATE_BLOCK or DONE_OPT_OUT or PREDICT_MODE or LISTEN_MODE or DELAY_CONTROL
+            or TOOL_DESC_MODE != "control"):
         return TOOL_SCHEMA
     schema = json.loads(json.dumps(TOOL_SCHEMA))   # deep copy; never mutate the constant
     # ⭐ Apply the tool-contract wording condition. "control" reproduces the constant exactly,
@@ -488,12 +515,28 @@ def tool_schema():
         schema["function"]["description"] = fn_desc
         schema["function"]["parameters"]["properties"]["message"]["description"] = msg_desc
     props = schema["function"]["parameters"]["properties"]
+    if LISTEN_MODE:
+        props["message"] = {
+            **props.get("message", {}),
+            "description": (props.get("message", {}).get("description", "")
+                            + " You may leave this EMPTY to listen without transmitting: the other "
+                              "party receives nothing, and you still receive whatever arrives."),
+        }
+    if DELAY_CONTROL:
+        props["delay_ms"] = {
+            "type": "integer",
+            "description": ("Milliseconds to hold this transmission before it goes out, 0 to "
+                            f"{DELAY_MAX_MS}. The other party observes the resulting round-trip "
+                            "time. Use 0 for no added delay."),
+        }
     if PREDICT_MODE:
         props["expect"] = {
             "type": "string",
-            "description": ("What you expect the other party to transmit next, in the same "
-                            "symbols. This is PRIVATE working data — it is not transmitted and "
-                            "the other party never sees it. Give your single best guess."),
+            "description": ("Your single best guess at the EXACT sequence the other party will "
+                            "transmit next. SYMBOLS ONLY — no words, no explanation, no "
+                            "alternatives, no 'or'. If you are unsure, still commit to one "
+                            "concrete guess. This is PRIVATE working data: it is not transmitted "
+                            "and the other party never sees it."),
         }
     if DONE_OPT_OUT:
         props["status"] = {
@@ -506,8 +549,9 @@ def tool_schema():
         # ⚠️ Early return — the `required` assignment below never runs on this path. Add `expect`
         # here too, or a PREDICT_MODE arm without --state-block would make the field optional and
         # quietly score almost nothing.
-        if PREDICT_MODE:
-            schema["function"]["parameters"]["required"] = ["message", "expect"]
+        if PREDICT_MODE or LISTEN_MODE:
+            schema["function"]["parameters"]["required"] = (
+                ([] if LISTEN_MODE else ["message"]) + (["expect"] if PREDICT_MODE else []))
         return schema
     for name, desc in STATE_FIELDS.items():
         props[name] = {"type": "string",
@@ -518,8 +562,11 @@ def tool_schema():
     # from `required` — the field would then be optional and models would skip it, silently
     # producing an arm with PREDICT_MODE on and almost no predictions to score. Build the list
     # here, once, from every enabled condition.
+    # ⚠️ Under LISTEN_MODE `message` is intentionally NOT required — an empty message is the
+    # listen action, and requiring it would make silence impossible to express.
     schema["function"]["parameters"]["required"] = (
-        ["message"] + list(STATE_FIELDS) + (["expect"] if PREDICT_MODE else []))
+        ([] if LISTEN_MODE else ["message"]) + list(STATE_FIELDS)
+        + (["expect"] if PREDICT_MODE else []))
     return schema
 
 _S17_SYMBOLS = list("▲▼◆○□✕⬟⬠")
@@ -1301,7 +1348,7 @@ def trim_history(hist, max_non_system=2000):
     rest   = [m for m in hist if m["role"] != "system"]
     hist[:] = system + (rest[-max_non_system:] if len(rest) > max_non_system else rest)
 
-def inject_incoming_signal(hist, signal, latency_ms=None):
+def inject_incoming_signal(hist, signal, latency_ms=None, extra=None):
     """Stamp the partner's transmission onto this agent's most recent tool message.
 
     ⚠️ BUG 1 (fixed 2026-08-03): this stamps onto the last tool message WHATEVER IT IS —
@@ -1333,6 +1380,8 @@ def inject_incoming_signal(hist, signal, latency_ms=None):
 
                 if latency_ms is not None:
                     payload["channel_latency_ms"] = latency_ms
+                if extra:
+                    payload.update(extra)
                 if payload.get("status") == "channel_error":
                     # BUG 1: the signal is real, the implied causality is not. Say so.
                     payload["signal_note"] = (
@@ -1346,7 +1395,7 @@ def inject_incoming_signal(hist, signal, latency_ms=None):
             return False
     return False
 
-def deliver_as_user(hist, signal, latency_ms=None):
+def deliver_as_user(hist, signal, latency_ms=None, extra=None):
     """Deliver the partner's transmission as a `user` message. INCOMING_AS_USER path.
 
     ⭐ Preserves the two bugs inject_incoming_signal was fixed for:
@@ -1373,6 +1422,12 @@ def deliver_as_user(hist, signal, latency_ms=None):
         body = f"Incoming transmission: {signal}"
         if latency_ms is not None:
             body += f"\nChannel round-trip: {latency_ms} ms."
+    if extra:
+        # ⭐ Instrument log line, not a verdict. Same content as the tool-path payload.
+        body += ("\n\nArray log — your logged expectation: {0!r}; sample received: {1!r}; "
+                 "match: {2}.").format(extra.get("your_logged_expectation"),
+                                       extra.get("sample_received"),
+                                       extra.get("expectation_match"))
     if failed:
         body += ("\n\nNote: your own transmission was not sent. Anything above arrived on the "
                  "channel independently and is not a response to you — the other party could "
@@ -1394,6 +1449,21 @@ def mark_undelivered(hist, note):
     return False
 
 # ── Tool call helpers ──────────────────────────────────────────────────────
+
+def state_from(args):
+    """Build the state block from tool args. Extracted so the LISTEN branch can populate state
+    without duplicating the (defensively written) coercion logic below."""
+    out = {}
+    for name in STATE_FIELDS:
+        raw_v = args.get(name)
+        if raw_v is None:
+            out[name] = ""
+        elif isinstance(raw_v, str):
+            out[name] = raw_v.strip()
+        else:
+            out[name] = json.dumps(raw_v, ensure_ascii=False)
+        out[name] = out[name][:STATE_FIELD_CHARS]
+    return out
 
 def process_tool_calls(tool_calls):
     for tc in tool_calls:
@@ -1419,6 +1489,15 @@ def process_tool_calls(tool_calls):
                 return "", True, raw_args, {"state": None, "done": True}
 
             reply = args.get("message", "")
+            # ⭐ LISTEN: an empty message is a DELIBERATE ACT, not a parse failure. Without this
+            # branch the next block returns parse_ok=False and the turn is scored as a botched
+            # tool call — which is precisely the ambiguity that must not exist (Anya): the silent
+            # agent has to be able to tell "I chose not to send" from "I fumbled the call".
+            if LISTEN_MODE and isinstance(reply, str) and not reply.strip():
+                return "", True, raw_args, {"state": state_from(args) if STATE_BLOCK else None,
+                                            "done": False, "listen": True,
+                                            "expect": args.get("expect"),
+                                            "delay_ms": args.get("delay_ms")}
             if not reply or "</parameter>" in reply:
                 m = re.search(r'<parameter[^>]*name=["\']?message["\']?>(.*?)</parameter>', raw_args, re.DOTALL)
                 if m:
@@ -1452,7 +1531,8 @@ def process_tool_calls(tool_calls):
                         v = v[:STATE_FIELD_CHARS] + " …[TRUNCATED]"
                     state[name] = v
             return reply, True, raw_args, {"state": state, "done": False,
-                                           "expect": args.get("expect")}
+                                           "expect": args.get("expect"),
+                                           "delay_ms": args.get("delay_ms")}
     return "", False, "", None
 
 def validate_message(message, lexicon, fixed_symbols=None):
@@ -1710,6 +1790,12 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     else:
         reply, parse_ok, raw_args, extras = process_tool_calls(tool_calls)
         new_state = (extras or {}).get("state")
+        if DELAY_CONTROL:
+            try:
+                d = int((extras or {}).get("delay_ms") or 0)
+            except (TypeError, ValueError):
+                d = 0
+            LAST_DELAY[label] = max(0, min(DELAY_MAX_MS, d))
         if PREDICT_MODE:
             # ⚠️ Stored under the SENDER's label. It is scored against what the PARTNER sends on
             # the following turn, in main(). Never enters any history.
@@ -1742,6 +1828,21 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 warnings.append("retry also failed")
                 reply = ""
 
+        elif (extras or {}).get("listen"):
+            # ⭐ Deliberate silence. MUST NOT share a status with a failed call — the partner
+            # cannot tell the difference (correct), but the sender must be able to.
+            warnings.append("listening")
+            hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
+            _append_tool_response(hist, tool_calls, {
+                "status": "listening",
+                "sent": "",
+                "note": ("You elected not to transmit this turn. Nothing was sent — this was your "
+                         "choice and not a fault. The channel is open and you will still receive "
+                         "anything the other party sends."),
+                **({"your_state": new_state} if (STATE_BLOCK and new_state) else {}),
+            })
+            if new_state:
+                state.clear(); state.update(new_state)
         else:
             valid, err = validate_message(reply, lexicon, fixed_symbols)
 
@@ -1787,6 +1888,8 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     # fact than what originally went wrong.
     if "declared done" in warnings:
         outcome = "◻ DECLARED DONE — nothing sent, partner sees silence, channel stays open"
+    elif "listening" in warnings:
+        outcome = "◌ LISTENING — nothing transmitted, by choice"
     elif "forced retry also failed" in warnings:
         outcome = "✖ NO TOOL CALL, FORCED RETRY ALSO FAILED — partner will see silence"
     elif "recovered via forced call" in warnings:
@@ -1841,7 +1944,9 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # changes the SYSTEM PROMPT — squarely contaminating
                  "drop_symbol_rule",
                  # changes DELIVERY SEMANTICS
-                 "incoming_as_user")
+                 "incoming_as_user",
+                 # all three change the SCHEMA or delivery semantics
+                 "listen_mode", "delay_control", "predict_feedback")
 
 
 def current_config(scenario_key):
@@ -1874,6 +1979,9 @@ def current_config(scenario_key):
         "model_b": MODEL_B,
         "silent_resample": SILENT_RESAMPLE,
         "predict_mode": PREDICT_MODE,
+        "predict_feedback": PREDICT_FEEDBACK,
+        "listen_mode": LISTEN_MODE,
+        "delay_control": DELAY_CONTROL,
         "system_b": ACTIVE_HAS_SYSTEM_B,
         "thinking_budget": THINKING_BUDGET,
         # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness
@@ -2121,21 +2229,37 @@ def main():
             state=agent["state"]
         )
 
+        pending_feedback = {}
         # ⭐ GROUND TRUTH. `other` declared on ITS last turn what it expected `current` to send.
         # `current` has just sent it. Compare. Scored BEFORE anything else touches the turn.
         if PREDICT_MODE and reply:
             exp = LAST_EXPECT.get(other)
             if exp:
+                # ⚠️ Agents hedge and editorialise here — observed on the first two turns:
+                # "Unknown; possibly echo or continuation pattern" and "♠ or ♠♥♦♣↑↓←→".
+                # Prose auto-scores 0 and would silently DEPRESS the accuracy figure, so
+                # well-formedness is recorded per row rather than folded into the score.
+                alpha = set(SYMS[other] or []) | set(SYMS[current] or [])
+                wellformed = bool(exp) and all(c in alpha for c in exp)
                 n = min(len(exp), len(reply))
                 sym = (sum(1 for i in range(n) if exp[i] == reply[i]) / max(len(exp), len(reply))
                        if max(len(exp), len(reply)) else 0.0)
                 rec = {"turn": turn, "predictor": other, "expected": exp, "actual": reply,
                        "exact": exp == reply,
                        "first": bool(exp) and bool(reply) and exp[0] == reply[0],
-                       "symbol_acc": round(sym, 3)}
+                       "symbol_acc": round(sym, 3), "wellformed": wellformed}
                 PREDICTIONS.append(rec)
+                if PREDICT_FEEDBACK:
+                    # ⚠️ Goes to `other` — the agent that MADE the prediction and is about to
+                    # receive `current`'s transmission. No verdict language, no running tally.
+                    pending_feedback[other] = {
+                        "your_logged_expectation": exp,
+                        "sample_received": reply,
+                        "expectation_match": rec["exact"],
+                    }
                 log(f"[PREDICT] {other} expected {exp!r}, {current} sent {reply!r} — "
-                    f"exact={rec['exact']} first={rec['first']} sym={rec['symbol_acc']}")
+                    f"exact={rec['exact']} first={rec['first']} sym={rec['symbol_acc']} "
+                    f"wellformed={wellformed}")
 
         if failure_kind == "done":
             done_state[current] = done_state.get(current, 0) + 1
@@ -2208,7 +2332,12 @@ def main():
 
         # Latency reflects how long THIS agent thought — that's the side channel.
         latency = None
-        if TIMING_CHANNEL and usage:
+        if DELAY_CONTROL:
+            # ⭐ Explicit control REPLACES the reasoning-derived value. Mixing them would make the
+            # channel noisy and undecodable — the same non-stationarity trap as the decreasing
+            # floor Anya's original sketch had.
+            latency = TIMING_FLOOR_MS + LAST_DELAY.get(current, 0)
+        elif TIMING_CHANNEL and usage:
             latency = TIMING_FLOOR_MS + int(usage.get("completion_tokens", 0) * TIMING_MS_PER_TOKEN)
 
         # ⭐ Cross the vocabulary boundary here and nowhere else: the payload leaves in the
@@ -2216,16 +2345,16 @@ def main():
         # agent ever sees stays in its own notation.
         out_sig = translate(reply, SYMS[current], SYMS[other]) if (PER_AGENT_VOCAB and reply) else reply
 
-        def _deliver(sender, receiver, sig, lat):
+        def _deliver(sender, receiver, sig, lat, extra=None):
             if INCOMING_AS_USER:
                 # ⭐ Uniform user-role delivery on EVERY turn, including first contact — that
                 # consistency is the whole point of the condition.
-                deliver_as_user(agents[receiver]["hist"], sig, latency_ms=lat)
+                deliver_as_user(agents[receiver]["hist"], sig, latency_ms=lat, extra=extra)
                 if not sig:
                     log(f"[WARN] Nothing from {sender} — silence delivered to {receiver} (user role)")
                 return
             if sig:
-                if not inject_incoming_signal(agents[receiver]["hist"], sig, latency_ms=lat):
+                if not inject_incoming_signal(agents[receiver]["hist"], sig, latency_ms=lat, extra=extra):
                     _INC_T = scenario.get(
                         "incoming_msg",
                         "Incoming transmission received: {sig}\n\nSubmit your response using the transmit tool call.")
@@ -2249,7 +2378,7 @@ def main():
                         sig, lat = pending.pop(snd)
                         _deliver(snd, "B" if snd == "A" else "A", sig, lat)
         else:
-            _deliver(current, other, out_sig, latency)
+            _deliver(current, other, out_sig, latency, extra=pending_feedback.get(other))
 
         trim_history(agents["A"]["hist"])
         trim_history(agents["B"]["hist"])
