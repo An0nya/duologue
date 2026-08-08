@@ -146,6 +146,10 @@ if "--seed" in ARGV_FLAGS:
     # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
     # parser would take "♠" as the value and push the rest onto the positional stream.
     D.SEED_OVERRIDE = str(ARGV_FLAGS["--seed"])
+if "--silent-resample" in ARGV_FLAGS:
+    # ⚠️ Rung 1 of the retry ladder: discard an unusable generation and resample BEFORE the model
+    # ever sees an error payload. Keeps harness errors out of the transcript (§29/§32).
+    D.SILENT_RESAMPLE = True
 if "--model-b" in ARGV_FLAGS:
     # ⚠️ Breaks self-play. Every mirroring result in the corpus assumes both agents are the same
     # weights; an arm with --model-b is NOT comparable to them on echo/convergence measures.

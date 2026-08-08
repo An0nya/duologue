@@ -262,6 +262,19 @@ INCOMING_AS_USER = False
 # and it is recorded per-checkpoint for provenance. A resume with a different B is a DIFFERENT
 # experiment but not a FALSIFIED history; flagged in the log instead of hard-gated.
 MODEL_B = None
+# ⭐ SILENT_RESAMPLE — rung 1 of Anya's retry ladder (2026-08-07).
+#     failed tool call -> RESAMPLE SILENTLY (discard the bad generation entirely)
+#                      -> if that fails too, show the model the error and retry  [already existed]
+#                      -> if that fails, silence, end turn                        [already existed]
+# ⚠️⚠️ WHY THIS IS NOT A CONVENIENCE FEATURE: rungs 2 and 3 already exist, and rung 2 PUTS THE
+# HARNESS ERROR INTO THE TRANSCRIPT where the agent then reasons about it. That is the documented
+# §29/§32 contamination class — `channel_error` payloads carrying a real signal that implied false
+# causality — and it is the same species as the 47-of-48 manufactured whitespace payloads of
+# 2026-08-03. Rung 1 keeps CLEAN failures out of the record entirely: a bad generation that a
+# plain resample fixes never happened, as far as the history is concerned.
+# ⚠️ Costs one extra API call on failure turns ONLY. Off by default so the existing corpus stays
+# byte-comparable; enable with --silent-resample.
+SILENT_RESAMPLE = False
 # Set in main() from the active scenario; provenance only (records whether B ran a different
 # system prompt). ⚠️ It IS in CONTAMINATING via the scenario key itself.
 ACTIVE_HAS_SYSTEM_B = False
@@ -1585,6 +1598,33 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     rc, hist_content, tool_calls, lp, lp_colored, failed, usage = _call_agent(
         hist, label, model=model, level=level, completion_tokens=completion_tokens)
 
+    # ⭐ RUNG 1 — silent resample. Nothing has been appended to `hist` yet at this point, which is
+    # exactly why the discard is clean: the failed generation leaves no trace for the agent to
+    # read later. Only structural failures qualify (no tool call / unparseable args / symbols
+    # outside the alphabet). A TRANSPORT failure is NOT resampled here — it is handled below and
+    # must abort the run rather than silently burn a second call against a dead endpoint.
+    if SILENT_RESAMPLE and failed != "transport":
+        def _unusable(tcs):
+            if not tcs:
+                return "no tool call"
+            reply, ok, _, _ = process_tool_calls(tcs)
+            if not ok:
+                return "malformed args"
+            good, _err = validate_message(reply, lexicon, fixed_symbols)
+            return None if good else "invalid symbols"
+        why = _unusable(tool_calls)
+        if why:
+            log(f"[RESAMPLE {label}] rung 1 — {why}; discarding and resampling silently")
+            rc2, hc2, tc2, lp2, lpc2, failed2, usage2 = _call_agent(
+                hist, label, model=model, level=level, completion_tokens=completion_tokens)
+            if failed2 != "transport" and not _unusable(tc2):
+                log(f"[RESAMPLE {label}] rung 1 ✅ recovered — the failure never entered history")
+                rc, hist_content, tool_calls, lp, lp_colored, usage = (
+                    rc2, hc2, tc2, lp2, lpc2, usage2)
+            else:
+                log(f"[RESAMPLE {label}] rung 1 ✖ still unusable — falling through to rung 2 "
+                    f"(model sees the error)")
+
     if failed == "transport":
         read_log(f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n"
                  f"{'='*72}\n\n[no reasoning — the call never returned]\n\n"
@@ -1793,6 +1833,7 @@ def current_config(scenario_key):
         "drop_symbol_rule": DROP_SYMBOL_RULE,
         "incoming_as_user": INCOMING_AS_USER,
         "model_b": MODEL_B,
+        "silent_resample": SILENT_RESAMPLE,
         "system_b": ACTIVE_HAS_SYSTEM_B,
         "thinking_budget": THINKING_BUDGET,
         # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness
