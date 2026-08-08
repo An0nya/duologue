@@ -117,10 +117,40 @@ if "--no-logprobs" in ARGV_FLAGS:
 if "--thinking-budget" in ARGV_FLAGS:
     # ⚠️ oMLX/mlx backend only; ignored on OpenRouter (which uses reasoning.max_tokens).
     D.THINKING_BUDGET = int(ARGV_FLAGS["--thinking-budget"])
+if "--dry" in ARGV_FLAGS:
+    # ⚠️ PATCHED oMLX ONLY. An unpatched server accepts these fields and ignores them silently,
+    # so the arm would log DRY and not have it. Gate below verifies the install before launch.
+    D.DRY_MULTIPLIER = float(ARGV_FLAGS["--dry"])
+if "--dry-base" in ARGV_FLAGS:      D.DRY_BASE = float(ARGV_FLAGS["--dry-base"])
+if "--dry-allowed" in ARGV_FLAGS:   D.DRY_ALLOWED_LENGTH = int(ARGV_FLAGS["--dry-allowed"])
+if "--dry-range" in ARGV_FLAGS:     D.DRY_PENALTY_RANGE = int(ARGV_FLAGS["--dry-range"])
+if D.DRY_MULTIPLIER is not None:
+    # ⭐ L4 identity gate: prove the SERVER can honour DRY before spending an arm on it.
+    # Checks the bundle source, because the API cannot tell us — an unpatched oMLX returns a
+    # perfectly normal 200 for a request carrying dry_multiplier.
+    import subprocess as _sp
+    _hit = _sp.run(["grep", "-rl", "dry_multiplier",
+                    "/Applications/oMLX.app/Contents/Resources/omlx/"],
+                   capture_output=True, text=True).stdout.split()
+    if D.BACKEND != "mlx":
+        raise SystemExit("⛔ --dry is mlx/oMLX only; OpenRouter has no DRY equivalent.")
+    if len(_hit) < 5:
+        raise SystemExit(
+            f"⛔ DRY GATE FAILED — only {len(_hit)} patched file(s) found in the oMLX bundle, "
+            "expected 5 (request.py, scheduler.py, server.py, api/openai_models.py, "
+            "engine/batched.py). An oMLX update has probably reverted the patch. Reapply from "
+            "~/Projects/tools/omlx-dry-patch/*.patch before running a DRY arm.")
+    print(f"# DRY GATE ✅ {len(_hit)} patched files present in the oMLX bundle", flush=True)
 if "--seed" in ARGV_FLAGS:
     # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
     # parser would take "♠" as the value and push the rest onto the positional stream.
     D.SEED_OVERRIDE = str(ARGV_FLAGS["--seed"])
+if "--tool-desc" in ARGV_FLAGS:
+    # ⭐ Tool-contract wording condition: control|silent|validated|delivery (see TOOL_DESCS).
+    # ⚠️ The shipped default is FALSE in two places — it forbids whitespace the validator allows,
+    # and claims the reply arrives in the same call when the turn loop delivers it afterwards.
+    # An unknown value hard-exits inside tool_schema() rather than silently running control.
+    D.TOOL_DESC_MODE = str(ARGV_FLAGS["--tool-desc"])
 if "--rep-penalty" in ARGV_FLAGS:
     # ⚠️ Wave boundary — see the constant's note in duologue_or.py. 1.15 is the measured value.
     D.REPETITION_PENALTY = float(ARGV_FLAGS["--rep-penalty"])

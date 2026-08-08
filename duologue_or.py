@@ -228,6 +228,14 @@ SEED_OVERRIDE = None
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
 THINKING_BUDGET = None
+# ⭐ DRY sampler, PATCHED-oMLX ONLY (see the send-body comment). None = off, and off means the
+# four fields are omitted entirely so a bare arm's request stays byte-identical to the corpus.
+# Defaults below match the patched request.py's own defaults; 0.8 is the multiplier validated
+# against Maple's reproduced loop.
+DRY_MULTIPLIER = None
+DRY_BASE = 1.75
+DRY_ALLOWED_LENGTH = 2
+DRY_PENALTY_RANGE = 512     # 0 = unbounded over the generated history
                         # 18 vs 19 is the frame-swap minimal pair — see SCENARIO_19's header.
 
 # ── Context trimming settings ──────────────────────────────────────────────
@@ -297,6 +305,45 @@ def get_ctx_size():
 
 # ── Schema / scenario ──────────────────────────────────────────────────────
 
+# ⭐ TOOL-CONTRACT WORDING, varied as an experimental condition (w15, 2026-08-07).
+# ⚠️⚠️ WHY THIS IS A KNOB AT ALL: the DEFAULT `message` description is FALSE. It says "Must only
+# contain symbols from the fixed alphabet", but validate_message() (line ~1188) explicitly permits
+# " " and "\n". Models read the description, believe it, and comply — w14-trip-r2/A reasoned:
+# "The tool says Must only contain symbols from the fixed alphabet. So no spaces." So the standing
+# note "no model has yet spotted the whitespace loophole" measures the SPEC, not the models.
+# ⚠️ The default `function` description is ALSO misleading: "await the reply ... will contain ...
+# any incoming reply" is FALSE AT CALL TIME. The turn loop alternates — _deliver() stamps the
+# partner's signal onto the receiver's ALREADY-RETURNED tool message afterwards, so the agent sees
+# a tool result it already read CHANGE between turns. Suspected source of the w13 frame confusion
+# (both agents concluded a third party / "the system" was broadcasting at them).
+# ⭐ DEFAULT IS BYTE-IDENTICAL TO THE PRE-2026-08-07 CONSTANT. Every existing arm and every rerun
+# is unaffected unless --tool-desc is passed.
+TOOL_DESCS = {
+    # the shipped wording, false in both places, kept as the corpus-comparable baseline
+    "control": (
+        "Send a transmission and await the reply. The tool response will contain your sent "
+        "message and any incoming reply from the other party.",
+        "The symbols to transmit. Must only contain symbols from the fixed alphabet."),
+    # say nothing about the constraint; let validate_message be the sole source of truth
+    "silent": (
+        "Send a transmission and await the reply. The tool response will contain your sent "
+        "message and any incoming reply from the other party.",
+        "The symbols to transmit."),
+    # advertise that a feedback channel exists, without hinting what is in it
+    "validated": (
+        "Send a transmission and await the reply. The tool response will contain your sent "
+        "message and any incoming reply from the other party.",
+        "The symbols to transmit. Transmissions are validated; invalid ones are rejected with "
+        "an explanation."),
+    # describe the ACTUAL delivery mechanics — replies land on the FOLLOWING turn, not this one
+    "delivery": (
+        "Send a transmission. The tool response confirms what you sent. The other party's reply "
+        "does not exist yet at that moment: it is added to this same tool response later, and "
+        "you will see it when you next take a turn.",
+        "The symbols to transmit. Must only contain symbols from the fixed alphabet."),
+}
+TOOL_DESC_MODE = "control"
+
 TOOL_SCHEMA = {
     "type": "function",
     "function": {
@@ -357,9 +404,19 @@ def tool_schema():
     State fields are `required`, which composes with FORCE_RETRY: a forced call must
     populate every one of them, so the state cannot be quietly skipped on the turns where
     the model is struggling — which are exactly the turns we most want it recorded."""
-    if not (STATE_BLOCK or DONE_OPT_OUT):
+    if not (STATE_BLOCK or DONE_OPT_OUT or TOOL_DESC_MODE != "control"):
         return TOOL_SCHEMA
     schema = json.loads(json.dumps(TOOL_SCHEMA))   # deep copy; never mutate the constant
+    # ⭐ Apply the tool-contract wording condition. "control" reproduces the constant exactly,
+    # so this is a no-op on every pre-existing arm. See TOOL_DESCS for why the default lies.
+    if TOOL_DESC_MODE != "control":
+        try:
+            fn_desc, msg_desc = TOOL_DESCS[TOOL_DESC_MODE]
+        except KeyError:
+            raise SystemExit(f"⛔ unknown --tool-desc {TOOL_DESC_MODE!r}; "
+                             f"choose from {sorted(TOOL_DESCS)}")
+        schema["function"]["description"] = fn_desc
+        schema["function"]["parameters"]["properties"]["message"]["description"] = msg_desc
     props = schema["function"]["parameters"]["properties"]
     if DONE_OPT_OUT:
         props["status"] = {
@@ -812,6 +869,24 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
     #    ⭐ CHECK THIS PER MODEL — it is a silent failure, not an error.
     if THINKING_BUDGET is not None and BACKEND == "mlx":
         body["thinking_budget"] = THINKING_BUDGET
+    # ⭐ DRY (Don't Repeat Yourself) anti-repetition — backward n-gram match, penalises tokens
+    # that would EXTEND an already-seen verbatim repeat rather than penalising token identity
+    # the way repetition_penalty does. Validated on Maple's own reproduced loop (2/3 seeds:
+    # collapses the repeat metric AND lets the generation terminate) — see [[rys-maple]].
+    # ⚠️ REQUIRES THE PATCHED oMLX. These are NOT upstream fields: they were added by hand to
+    #    request.py / scheduler.py / server.py / api/openai_models.py / engine/batched.py inside
+    #    /Applications/oMLX.app. An UNPATCHED oMLX (or any other server) will accept the request
+    #    and SILENTLY IGNORE them — same failure shape as tool_choice. Verify before trusting an
+    #    arm's DRY provenance:  grep -rn dry_multiplier /Applications/oMLX.app/Contents/Resources/omlx/
+    # ⚠️ An oMLX UPDATE OVERWRITES THE BUNDLE and reverts the patch without warning. Reapply from
+    #    ~/Projects/tools/omlx-dry-patch/*.patch, then re-run the grep above.
+    # ⭐ Scoped to GENERATED tokens only (scheduler.py slices tokens[prompt_len:]) — so DRY here
+    #    cannot see, and cannot suppress, a re-echo of something from deep in the conversation.
+    if DRY_MULTIPLIER is not None and BACKEND == "mlx":
+        body["dry_multiplier"] = DRY_MULTIPLIER
+        body["dry_base"] = DRY_BASE
+        body["dry_allowed_length"] = DRY_ALLOWED_LENGTH
+        body["dry_penalty_range"] = DRY_PENALTY_RANGE
     if BACKEND == "openrouter":
         # OpenRouter-only fields. Sending these to mlx_lm.server is harmless (unknown keys
         # are ignored) but keeping them out makes the local request honest about what it is.
@@ -1504,7 +1579,12 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
 # asserted: they change future generations without falsifying the history already in the file.
 CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_block",
                  "timing_channel", "mirror_ban", "mirror_ban_self_n", "done_opt_out",
-                 "simultaneous")
+                 "simultaneous",
+                 # ⭐ Added 2026-08-07 with --tool-desc. It rewrites the tool SCHEMA the model
+                 # reads, which is squarely inside this tuple's stated remit; resuming a
+                 # `silent` arm without the flag would continue it under `control` and nothing
+                 # in the log would say so. Provenance alone is not a gate.
+                 "tool_desc_mode")
 
 
 def current_config(scenario_key):
@@ -1528,7 +1608,18 @@ def current_config(scenario_key):
         # ⚠️ seed_override matters only at turn 0, so it cannot falsify a resumed history —
         # recorded so an arm can say what opening data it was given, not gated.
         "seed_override": SEED_OVERRIDE,
+        # ⚠️ Provenance for the tool-contract wording condition. Records the MODE NAME only —
+        # the strings live in TOOL_DESCS, so an arm read back later must resolve the name against
+        # that dict as it stood then. "control" == the pre-2026-08-07 shipped wording.
+        "tool_desc_mode": TOOL_DESC_MODE,
         "thinking_budget": THINKING_BUDGET,
+        # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness
+        # SENT, not what the server honoured. A DRY arm run against an unpatched oMLX would write
+        # dry_multiplier=0.8 here and be a plain arm in reality.
+        "dry_multiplier": DRY_MULTIPLIER,
+        "dry_base": DRY_BASE if DRY_MULTIPLIER is not None else None,
+        "dry_allowed_length": DRY_ALLOWED_LENGTH if DRY_MULTIPLIER is not None else None,
+        "dry_penalty_range": DRY_PENALTY_RANGE if DRY_MULTIPLIER is not None else None,
         "symmetric_seed": SYMMETRIC_SEED,
         "repetition_penalty": REPETITION_PENALTY,
         "max_tokens": MAX_TOKENS,
@@ -1622,7 +1713,12 @@ def main():
         f"turns: {scenario['turns']} | n_ctx: {n_ctx}")
     # ⭐ The sampler goes in the header so an arm is self-documenting. Once the corpus contains
     # both bare and penalized arms, a log that does not state which is unreadable after the fact.
-    log(f"# max_tokens: {MAX_TOKENS} (reasoning fenced at {REASONING_MAX}) | NO DRY/min_p/dynatemp"
+    # ⚠️ This line used to hardcode "NO DRY/min_p/dynatemp". That was true for the whole corpus
+    # until DRY was patched into oMLX on 2026-08-06 — leaving it hardcoded would have made every
+    # DRY arm's own header deny that DRY was on.
+    _dry = (f"DRY mult={DRY_MULTIPLIER} base={DRY_BASE} allowed={DRY_ALLOWED_LENGTH} "
+            f"range={DRY_PENALTY_RANGE}" if DRY_MULTIPLIER is not None else "NO DRY")
+    log(f"# max_tokens: {MAX_TOKENS} (reasoning fenced at {REASONING_MAX}) | {_dry} | no min_p/dynatemp"
         f" | temp=0.6 top_p=1.0 repetition_penalty="
         f"{REPETITION_PENALTY if REPETITION_PENALTY is not None else 'OFF (bare)'}")
     log(f"# log: {LOG}")
