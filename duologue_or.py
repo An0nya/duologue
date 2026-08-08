@@ -321,6 +321,8 @@ LISTEN_PRIME = False
 # still compelled a transmission on every later turn from an agent that had explicitly stopped.
 # That is why the feature "only caused trouble" and has been off since it was built.
 DONE_DECLARED = {}
+# ⭐ Rejection fossil record for this arm — persisted into the checkpoint.
+REJECTIONS = []
 # ⭐ DELAY_CONTROL — an explicit `delay_ms` parameter on transmit, reported to the PARTNER as the
 # channel latency. Replaces the reasoning-length-derived value when on.
 # ⚠️ WHY EXPLICIT RATHER THAN IMPLICIT (Anya, 2026-08-08): the implicit channel is latency =
@@ -364,7 +366,17 @@ LEVEL_CONFIGS = [
     (15,    3.0),   # 2
     (10,    2.0),   # 3
     ( 5,    1.5),   # 4
-    ( 3,    1.0),   # 5: floor — keep 3 full, trim to p25 chars
+    ( 3,    1.0),   # 5: was the floor
+    # ⭐ 6-7 added 2026-08-08. w13 sat at level 5 for hundreds of turns while the prompt grew to
+    # 113k against N_CTX=32768 — the ladder ran out of rungs and context kept growing. Anya's
+    # constraint: NEVER trim real transmissions, only reasoning. These cut reasoning harder.
+    ( 2,    0.6),   # 6
+    ( 1,    0.35),  # 7: one full turn, older reasoning to ~a third of p25
+    # ⭐ 8 = EMERGENCY FLOOR. Older assistant REASONING is dropped ENTIRELY (trim_chars=0), not
+    # head/tail trimmed. Every TRANSMISSION and every tool result survives untouched — Anya's
+    # constraint holds: real channel content is never trimmed, only the agent's own thinking.
+    # ⚠️ Expect coherence loss; this exists so a 500+ turn arm degrades instead of dying.
+    ( 1,    0.0),   # 8
 ]
 
 # ── Logging ────────────────────────────────────────────────────────────────
@@ -1329,7 +1341,10 @@ def build_send_history(hist, level=0, completion_tokens=None):
     else:
         keep_full = set(asst_indices[-n_full_cfg:])
         p25_tok = _p25(completion_tokens or [])
-        trim_chars = max(100, int(p25_tok * CHARS_PER_TOKEN * trim_mult))
+        # ⚠️ trim_mult 0.0 means DROP the reasoning entirely (level 8); the max(100, …) floor
+        # would otherwise silently keep 100 chars per turn and defeat the emergency rung.
+        trim_chars = (0 if trim_mult == 0.0
+                      else max(100, int(p25_tok * CHARS_PER_TOKEN * trim_mult)))
 
     # ⭐ Index of the LAST tool message. Every earlier one gets its state block stripped —
     # this is the mechanism that makes the state REPLACED rather than appended. Without it,
@@ -1353,7 +1368,32 @@ def build_send_history(hist, level=0, completion_tokens=None):
             if isinstance(content, str) and "MESSAGE:" in content:
                 entry = {**entry, "content": content.split("MESSAGE:")[-1].strip()}
         elif entry.get("role") == "assistant" and entry.get("content") and i not in keep_full:
-            entry = {**entry, "content": _head_tail_trim(entry["content"], trim_chars)}
+            # ⚠️ trim_chars == 0 means DROP (level 8). _head_tail_trim treats a falsy limit as
+            # "no trim" and returns the string UNCHANGED — which made level 8 render LARGER than
+            # level 0. Handle the drop explicitly instead of relying on the helper.
+            entry = {**entry, "content": ("" if trim_chars == 0
+                                          else _head_tail_trim(entry["content"], trim_chars))}
+        # ⭐⭐ TOOL_CALL ARGUMENT TRIMMING (2026-08-08). MEASURED on w13: levels 1-5 trimmed ONLY
+        # assistant content, so tool messages (35 KB) and tool_call args (68 KB) were BYTE-IDENTICAL
+        # at level 0 and level 5 — 28% of the level-5 context, never touched.
+        # ⚠️ The tool_call args carry every past STATE BLOCK SUBMISSION. The state block was designed
+        # so state is REPLACED, not appended — that was enforced on the tool RESPONSE (`your_state`
+        # is stripped from all but the last) and never on the tool CALL. So every `lexicon` /
+        # `confirmed` / `open` / `sent` the agent ever wrote was still in context, verbatim, forever.
+        # ⭐ THE TRANSMISSION IS PRESERVED. Only the redundant private-state fields are dropped, and
+        # only from turns whose reasoning is already trimmed. No real transmission is ever lost.
+        if (trim_chars is not None and entry.get("role") == "assistant"
+                and entry.get("tool_calls") and i not in keep_full):
+            slim = []
+            for tc in entry["tool_calls"]:
+                try:
+                    a = json.loads(tc["function"].get("arguments") or "{}")
+                except (json.JSONDecodeError, ValueError):
+                    slim.append(tc); continue
+                keep = {k: a[k] for k in ("message",) if k in a}
+                slim.append({**tc, "function": {**tc["function"],
+                             "arguments": json.dumps(keep, ensure_ascii=False)}})
+            entry = {**entry, "tool_calls": slim}
         result.append(entry)
 
     return result
@@ -1550,6 +1590,37 @@ def process_tool_calls(tool_calls):
                                            "expect": args.get("expect"),
                                            "delay_ms": args.get("delay_ms")}
     return "", False, "", None
+
+# ⭐ NEAR-MISS TABLE: glyphs that are visually adjacent to an alphabet symbol. Observed in the
+# corpus as ♡ (U+2661 white heart) for ♥, ♢/◇ for ♦, ◻/■ for □. These are almost always MODEL
+# DAMAGE (quantization drift), not intent — the distinction the harness could not previously make.
+_NEAR_MISS = {"♡": "♥", "♢": "♦", "◇": "♦", "◻": "□", "■": "□", "☆": "★", "▵": "▲", "▿": "▼"}
+_ASCII_ARROW = set("<>^v|/\\-_")
+_STRUCTURAL = set(" \t\n\r") | {"⇥", "↵", "¶"}
+
+def classify_rejection(message, legal):
+    """Classify WHY a transmission fell outside the alphabet. Logging only — never admits anything.
+
+    ⭐ WHY THIS EXISTS (Anya, 2026-08-08): every guardrail in this harness is a fossil of a model
+    going outside the box, and each one added removes the ability to observe that behaviour again.
+    The attempts are all still on disk but the reject path threw the classification away, so a model
+    REACHING PAST ITS VOCABULARY and a model FALLING APART were indistinguishable.
+    ⚠️ Categories are heuristics, not ground truth. `near_miss` and `prose` in particular are
+    strongly confounded with quantization damage and with rep-penalty pushing a model off the exact
+    tokens it wants (harness note: none -> 2/4 off-alphabet, 1.10 -> 6/13, 1.15 -> 3/17).
+    ⚠️ DO NOT read a classification as intent without checking the arm's sampler settings."""
+    bad = [c for c in message if c not in legal]
+    cats = set()
+    for c in bad:
+        if c in _NEAR_MISS:              cats.add("near_miss")
+        elif c in _STRUCTURAL:           cats.add("structural")
+        elif c in _ASCII_ARROW:          cats.add("ascii_substitute")
+        elif c.isascii() and c.isalpha():cats.add("prose")
+        elif c.isascii() and c.isdigit():cats.add("digit")
+        elif c.isascii():                cats.add("punctuation")
+        elif ord(c) > 0x1F000:           cats.add("emoji")
+        else:                            cats.add("novel_symbol")
+    return sorted(cats), "".join(sorted(set(bad)))
 
 def validate_message(message, lexicon, fixed_symbols=None):
     invalid = [c for c in message if c not in lexicon and c not in (" ", "\n")]
@@ -1865,6 +1936,11 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
             if not valid:
                 warnings.append("invalid symbols — rejected")
                 log(f"[WARN {label}] {err}")
+                _legal = set(lexicon) | {" ", "\n"}
+                _cats, _bad = classify_rejection(reply, _legal)
+                REJECTIONS.append({"turn": turn, "agent": label, "attempted": reply[:200],
+                                   "bad_chars": _bad, "classes": _cats})
+                log(f"[REJECT {label}] classes={_cats} bad={_bad!r} attempted={reply[:120]!r}")
                 allowed_str = (" ".join(fixed_symbols) if fixed_symbols
                                else ", ".join(sorted(k for k in lexicon if k)))
                 hist.append({"role": "assistant", "content": hist_content, "tool_calls": tool_calls})
@@ -2072,7 +2148,8 @@ def save_state(agents, turn, scenario_key):
                    # anything not recorded here is effectively unsearchable across ~80 arms.
                    "config": current_config(scenario_key),
                    # ⭐ Ground-truth prediction record. Empty unless PREDICT_MODE.
-                   "predictions": PREDICTIONS},
+                   "predictions": PREDICTIONS,
+                   "rejections": REJECTIONS},
                   f, ensure_ascii=False)
     import os
     os.replace(tmp, STATE_PATH)
