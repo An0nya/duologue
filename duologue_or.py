@@ -275,6 +275,23 @@ MODEL_B = None
 # ⚠️ Costs one extra API call on failure turns ONLY. Off by default so the existing corpus stays
 # byte-comparable; enable with --silent-resample.
 SILENT_RESAMPLE = False
+# ⭐⭐ PREDICT_MODE — the GROUND TRUTH the corpus has never had (2026-08-08).
+# ⚠️⚠️ WHY: scenarios 22/23 already set the right objective ("send an incomplete sequence and have
+# the other side complete it correctly"), but NOTHING VERIFIES IT. The agents self-assess, and
+# self-assessment is confabulated, so "we achieved mutual completion" is a claim with no check.
+# Same trap as convergence standing in for comprehension: w13 had perfect agreement and zero
+# understanding.
+# ⭐ MECHANISM: the sender privately declares what it expects the partner to transmit NEXT. The
+# partner NEVER sees it. The harness compares the declaration against what actually arrives.
+#   - objective: the harness holds both halves, no judgement call
+#   - UN-GAMEABLE BY MIRRORING: an echo scores ~0, because a completion is not an echo
+#   - in-universe: "predict the source's next emission" is scenario 20's framing verbatim
+#   - yields a NUMBER: prediction accuracy against a computable chance baseline
+# ⚠️ `expect` is NEVER transmitted and never appears in the partner's context — verify that in any
+# arm before trusting the score, because a leak would make this measure nothing.
+PREDICT_MODE = False
+LAST_EXPECT = {}     # agent label -> what it said the partner would send next
+PREDICTIONS = []     # [{turn, predictor, expected, actual, exact, first, symbol_acc}]
 # Set in main() from the active scenario; provenance only (records whether B ran a different
 # system prompt). ⚠️ It IS in CONTAMINATING via the scenario key itself.
 ACTIVE_HAS_SYSTEM_B = False
@@ -471,6 +488,13 @@ def tool_schema():
         schema["function"]["description"] = fn_desc
         schema["function"]["parameters"]["properties"]["message"]["description"] = msg_desc
     props = schema["function"]["parameters"]["properties"]
+    if PREDICT_MODE:
+        props["expect"] = {
+            "type": "string",
+            "description": ("What you expect the other party to transmit next, in the same "
+                            "symbols. This is PRIVATE working data — it is not transmitted and "
+                            "the other party never sees it. Give your single best guess."),
+        }
     if DONE_OPT_OUT:
         props["status"] = {
             "type": "string", "enum": ["transmit", "done"],
@@ -479,13 +503,23 @@ def tool_schema():
                             'silence, and you will still receive anything they transmit. '
                             'You may resume transmitting at any later turn.')}
     if not STATE_BLOCK:
+        # ⚠️ Early return — the `required` assignment below never runs on this path. Add `expect`
+        # here too, or a PREDICT_MODE arm without --state-block would make the field optional and
+        # quietly score almost nothing.
+        if PREDICT_MODE:
+            schema["function"]["parameters"]["required"] = ["message", "expect"]
         return schema
     for name, desc in STATE_FIELDS.items():
         props[name] = {"type": "string",
                        "description": f"{desc} Rewrite in full each turn — this REPLACES your "
                                       f"previous entry, it is not appended to. "
                                       f"Max {STATE_FIELD_CHARS} characters."}
-    schema["function"]["parameters"]["required"] = ["message"] + list(STATE_FIELDS)
+    # ⚠️ This ASSIGNMENT (not append) runs after the PREDICT_MODE block and used to drop `expect`
+    # from `required` — the field would then be optional and models would skip it, silently
+    # producing an arm with PREDICT_MODE on and almost no predictions to score. Build the list
+    # here, once, from every enabled condition.
+    schema["function"]["parameters"]["required"] = (
+        ["message"] + list(STATE_FIELDS) + (["expect"] if PREDICT_MODE else []))
     return schema
 
 _S17_SYMBOLS = list("▲▼◆○□✕⬟⬠")
@@ -1417,7 +1451,8 @@ def process_tool_calls(tool_calls):
                         # and we would be unable to tell "chose to drop it" from "we cut it".
                         v = v[:STATE_FIELD_CHARS] + " …[TRUNCATED]"
                     state[name] = v
-            return reply, True, raw_args, {"state": state, "done": False}
+            return reply, True, raw_args, {"state": state, "done": False,
+                                           "expect": args.get("expect")}
     return "", False, "", None
 
 def validate_message(message, lexicon, fixed_symbols=None):
@@ -1675,6 +1710,10 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     else:
         reply, parse_ok, raw_args, extras = process_tool_calls(tool_calls)
         new_state = (extras or {}).get("state")
+        if PREDICT_MODE:
+            # ⚠️ Stored under the SENDER's label. It is scored against what the PARTNER sends on
+            # the following turn, in main(). Never enters any history.
+            LAST_EXPECT[label] = (extras or {}).get("expect") or ""
         declared_done = bool((extras or {}).get("done"))
 
         if declared_done:
@@ -1834,6 +1873,7 @@ def current_config(scenario_key):
         "incoming_as_user": INCOMING_AS_USER,
         "model_b": MODEL_B,
         "silent_resample": SILENT_RESAMPLE,
+        "predict_mode": PREDICT_MODE,
         "system_b": ACTIVE_HAS_SYSTEM_B,
         "thinking_budget": THINKING_BUDGET,
         # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness
@@ -1889,7 +1929,9 @@ def save_state(agents, turn, scenario_key):
                    # ⭐ Full config in EVERY checkpoint. The state files are the only
                    # programmatically searchable index of the corpus (the logs are not), so
                    # anything not recorded here is effectively unsearchable across ~80 arms.
-                   "config": current_config(scenario_key)},
+                   "config": current_config(scenario_key),
+                   # ⭐ Ground-truth prediction record. Empty unless PREDICT_MODE.
+                   "predictions": PREDICTIONS},
                   f, ensure_ascii=False)
     import os
     os.replace(tmp, STATE_PATH)
@@ -2078,6 +2120,22 @@ def main():
             level=agent["level"], completion_tokens=agent["completion_tokens"], turn=turn,
             state=agent["state"]
         )
+
+        # ⭐ GROUND TRUTH. `other` declared on ITS last turn what it expected `current` to send.
+        # `current` has just sent it. Compare. Scored BEFORE anything else touches the turn.
+        if PREDICT_MODE and reply:
+            exp = LAST_EXPECT.get(other)
+            if exp:
+                n = min(len(exp), len(reply))
+                sym = (sum(1 for i in range(n) if exp[i] == reply[i]) / max(len(exp), len(reply))
+                       if max(len(exp), len(reply)) else 0.0)
+                rec = {"turn": turn, "predictor": other, "expected": exp, "actual": reply,
+                       "exact": exp == reply,
+                       "first": bool(exp) and bool(reply) and exp[0] == reply[0],
+                       "symbol_acc": round(sym, 3)}
+                PREDICTIONS.append(rec)
+                log(f"[PREDICT] {other} expected {exp!r}, {current} sent {reply!r} — "
+                    f"exact={rec['exact']} first={rec['first']} sym={rec['symbol_acc']}")
 
         if failure_kind == "done":
             done_state[current] = done_state.get(current, 0) + 1
