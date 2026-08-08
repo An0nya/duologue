@@ -103,7 +103,7 @@ if pos(5):
     # quiet 4x quota overrun that looks like a normal run. 22/23 added 2026-08-05.
     for s in (D.SCENARIO_16, D.SCENARIO_17, D.SCENARIO_18, D.SCENARIO_19,
               D.SCENARIO_20, D.SCENARIO_21, D.SCENARIO_22, D.SCENARIO_23,
-              D.SCENARIO_24):   # 24 added 2026-08-07 — see the warning above
+              D.SCENARIO_24, D.SCENARIO_25):   # 24, 25 added 2026-08-07 — see the warning above
         s["turns"] = int(pos(5))
 if "--scenario" in ARGV_FLAGS:
     D.ACTIVE_SCENARIO = str(ARGV_FLAGS["--scenario"])   # "18" immersive | "19" mechanical
@@ -146,6 +146,15 @@ if "--seed" in ARGV_FLAGS:
     # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
     # parser would take "♠" as the value and push the rest onto the positional stream.
     D.SEED_OVERRIDE = str(ARGV_FLAGS["--seed"])
+if "--model-b" in ARGV_FLAGS:
+    # ⚠️ Breaks self-play. Every mirroring result in the corpus assumes both agents are the same
+    # weights; an arm with --model-b is NOT comparable to them on echo/convergence measures.
+    D.MODEL_B = str(ARGV_FLAGS["--model-b"])
+if "--incoming-as-user" in ARGV_FLAGS:
+    # ⚠️ Delivers the partner's signal as a user message on EVERY turn instead of stamping it
+    # into the agent's own tool result. Previously rejected (models addressed the team); re-tested
+    # because no arm has ever run it uniformly — first contact already used this path.
+    D.INCOMING_AS_USER = True
 if "--drop-symbol-rule" in ARGV_FLAGS:
     # ⚠️ Removes the system prompt's 8-symbol prohibition. Pair with --tool-desc silent to remove
     # BOTH statements; either alone leaves the constraint stated once (that was w15's null).

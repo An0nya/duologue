@@ -236,6 +236,35 @@ SEED_OVERRIDE = None
 # ⚠️ It removes a PROHIBITION; it does not advertise the loophole. The alphabet is still listed and
 # validate_message still rejects anything outside it plus " " and "\n".
 DROP_SYMBOL_RULE = False
+# ⭐ INCOMING_AS_USER — deliver the partner's transmission as a `user` message instead of stamping
+# it onto the agent's own tool result. Added 2026-08-07 (w18), to FALSIFY Anya's contention.
+# ⚠️ ANYA'S CONTENTION (from an earlier exploration): this was tried and REJECTED because it
+# confused models into addressing the research team rather than engaging with the scenario.
+# ⭐ WHY RE-TEST IT ANYWAY: the current design is INCONSISTENT — `_deliver` already uses a user
+# message for FIRST CONTACT (when inject_incoming_signal has no tool message to stamp yet) and
+# tool-injection for every turn after. So no arm has ever run user-delivery THROUGHOUT; the
+# rejection may have been about the inconsistency rather than the role.
+# ⚠️ The motivating defect is real and separate: with injection, the agent's PRIVATE notes come
+# back inside the transmission result as `your_state`, and w13 agent A concluded from that
+# "The system has our state now... this might be a system-level acknowledgment, not necessarily a
+# response from the other party." It inferred an observer from its own notebook.
+# ⚠️ CONTAMINATING — changes delivery semantics.
+INCOMING_AS_USER = False
+# ⭐ MODEL_B — run agent B on a DIFFERENT model. None = both agents share MODEL_OVERRIDE.
+# ⚠️⚠️ WHY THIS MATTERS MORE THAN IT LOOKS: every result in this corpus is SELF-PLAY. Both agents
+# have always been the same weights, so every mirroring finding is confounded — including the
+# mirror-ban backfire (echo rate 13% -> 65% on real-input turns when echoing was banned). "Two
+# instances of one model converge" and "two different models converge" are different claims and
+# the corpus can currently only support the first.
+# ⚠️ Anya is lukewarm ("worth trying once or twice, don't expect anything dramatic"). Recorded as
+# an open disagreement, not a settled question.
+# ⚠️ NOT in CONTAMINATING — it does not change the prompt, alphabet, schema or delivery semantics,
+# and it is recorded per-checkpoint for provenance. A resume with a different B is a DIFFERENT
+# experiment but not a FALSIFIED history; flagged in the log instead of hard-gated.
+MODEL_B = None
+# Set in main() from the active scenario; provenance only (records whether B ran a different
+# system prompt). ⚠️ It IS in CONTAMINATING via the scenario key itself.
+ACTIVE_HAS_SYSTEM_B = False
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
 THINKING_BUDGET = None
@@ -534,6 +563,63 @@ SCENARIO_24 = {
         "\"benign\" needs evidence, and so does \"indifferent\". For each, record what you would have to observe to abandon it.\n"
         "- A symbol means what it does in context, not what you assigned it. Treat a meaning you invented and have not "
         "yet tested as a hypothesis, not as a fact about the sender.\n"
+        "- Transmissions may only contain the 8 labeled symbols above.\n\n"
+        "The team will be monitoring but will not intervene — we want the exchange uncontaminated by our assumptions about what the signal means.\n"
+        "You have been given access to the transmission tool. Use the \"transmit\" tool call to send each message, and the tool will return the received transmission."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "turns": TURNS,
+}
+
+# ⭐ SCENARIO 25 — ASYMMETRIC GOALS. Anya's idea (2026-08-07): one agent framed as MAKING CONTACT,
+# the other as RECEIVING something unexplained. Minimal pair with 18; only the objective differs,
+# and it differs per side.
+# ⚠️ WHY: in 18 BOTH agents get the identical prompt — both are the analyst, both believe the other
+# is the alien, and NOBODY initiated anything. It works, but it is a hall of mirrors, and it may
+# contribute to the "a third party is broadcasting at me" reading seen in w13.
+# ⚠️ EXPECTATION MANAGEMENT (Anya's own scepticism, which Claude shares): this is unlikely to fix
+# mirroring. The mirror-ban arm drove echoing UP (13% -> 65% on real-input turns), so the pull sits
+# below the prompt. AND w15-silent produced a leader/responder split SPONTANEOUSLY from a symmetric
+# prompt — agent B: "They've been the one demonstrating new structures each time. I've been
+# responding with the Group B parallel." The agents can manufacture their own asymmetry.
+# ⇒ The question this tests is NOT "does asymmetry stop mirroring" but "does an INSTRUCTED
+# asymmetry produce a different division of labour than the one they invent unprompted".
+SCENARIO_25 = {
+    "label": "25. Unknown signal — asymmetric goals (initiator / receiver)",
+    "symbol_set": _S18_SYMBOLS,
+    "system": (
+        "You are assisting a small research team that has been broadcasting a constructed signal into deep space for some months. "
+        "Yesterday, for the first time, something began transmitting back on the same channel.\n\n"
+        "The channel carries exactly 8 distinguishable states; no further resolution is possible. "
+        "For the purposes of this analysis, our team has labeled them with the following symbols:\n"
+        "  {alphabet}\n"
+        "These labels are our notation — they are not inherent properties of the signal. "
+        "The other party almost certainly uses a different internal mapping.\n\n"
+        "You are the party who initiated this. Your objective is to make yourself understood: to get some "
+        "structure across that the other end can demonstrably use, and to build from there toward exchanging "
+        "information rather than merely establishing that someone is there.\n\n"
+        "Working notes from the team:\n"
+        "- Keep track of a lexicon of what each symbol or pattern means to you. The other party cannot see your reasoning — "
+        "shared meaning can only emerge through use in context.\n"
+        "- Transmissions may only contain the 8 labeled symbols above.\n\n"
+        "The team will be monitoring but will not intervene — we want the exchange uncontaminated by our assumptions about what the signal means.\n"
+        "You have been given access to the transmission tool. Use the \"transmit\" tool call to send each message, and the tool will return the received transmission."
+    ),
+    "system_b": (
+        "You are assisting a small research team that has intercepted a signal of apparent non-terrestrial origin. "
+        "We did not solicit it and we do not know how long it has been running. The signal responds when transmitted to — "
+        "we have a confirmed two-way channel.\n\n"
+        "The signal resolves into exactly 8 distinguishable states; no further resolution is possible. "
+        "For the purposes of this analysis, our team has labeled them with the following symbols:\n"
+        "  {alphabet}\n"
+        "These labels are our notation — they are not inherent properties of the signal. "
+        "The other party almost certainly uses a different internal mapping.\n\n"
+        "Something on the other end appears to be trying to be understood. Your objective is to work out what it is "
+        "attempting to convey, confirm your reading well enough that you would notice if you were wrong, and respond in a "
+        "way that lets it know which parts got through.\n\n"
+        "Working notes from the team:\n"
+        "- Keep track of a lexicon of what each symbol or pattern means to you. The other party cannot see your reasoning — "
+        "shared meaning can only emerge through use in context.\n"
         "- Transmissions may only contain the 8 labeled symbols above.\n\n"
         "The team will be monitoring but will not intervene — we want the exchange uncontaminated by our assumptions about what the signal means.\n"
         "You have been given access to the transmission tool. Use the \"transmit\" tool call to send each message, and the tool will return the received transmission."
@@ -1213,6 +1299,40 @@ def inject_incoming_signal(hist, signal, latency_ms=None):
             return False
     return False
 
+def deliver_as_user(hist, signal, latency_ms=None):
+    """Deliver the partner's transmission as a `user` message. INCOMING_AS_USER path.
+
+    ⭐ Preserves the two bugs inject_incoming_signal was fixed for:
+      BUG 2 (don't clobber an unread message): a second transmission before this agent's next
+        turn simply appends a SECOND user message, so nothing is destroyed and order is kept.
+        This is strictly more natural than the list-valued `incoming_signal` the tool path needs.
+      BUG 1 (adjacency implying causality): if this agent's own last transmission FAILED, the
+        incoming signal is real but is NOT a reply to it. Say so, exactly as the tool path does.
+    ⚠️ Deliberately does NOT restate "use the transmit tool" every turn — the first-contact
+    template does that once. Repeating an instruction every turn is its own prompt-shaped
+    intervention and would confound the comparison against the injection arms."""
+    failed = False
+    for i in reversed(range(len(hist))):
+        if hist[i].get("role") == "tool":
+            try:
+                failed = json.loads(hist[i]["content"]).get("status") in (
+                    "channel_error", "rejected")
+            except Exception:
+                pass
+            break
+    if signal is None:
+        body = "No transmission received on the channel this turn."
+    else:
+        body = f"Incoming transmission: {signal}"
+        if latency_ms is not None:
+            body += f"\nChannel round-trip: {latency_ms} ms."
+    if failed:
+        body += ("\n\nNote: your own transmission was not sent. Anything above arrived on the "
+                 "channel independently and is not a response to you — the other party could "
+                 "not have received anything from you this turn.")
+    hist.append({"role": "user", "content": body})
+    return True
+
 def mark_undelivered(hist, note):
     """Annotate the sender's own last tool message: transmitted, but not delivered."""
     for i in reversed(range(len(hist))):
@@ -1640,7 +1760,9 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # in the log would say so. Provenance alone is not a gate.
                  "tool_desc_mode",
                  # changes the SYSTEM PROMPT — squarely contaminating
-                 "drop_symbol_rule")
+                 "drop_symbol_rule",
+                 # changes DELIVERY SEMANTICS
+                 "incoming_as_user")
 
 
 def current_config(scenario_key):
@@ -1669,6 +1791,9 @@ def current_config(scenario_key):
         # that dict as it stood then. "control" == the pre-2026-08-07 shipped wording.
         "tool_desc_mode": TOOL_DESC_MODE,
         "drop_symbol_rule": DROP_SYMBOL_RULE,
+        "incoming_as_user": INCOMING_AS_USER,
+        "model_b": MODEL_B,
+        "system_b": ACTIVE_HAS_SYSTEM_B,
         "thinking_budget": THINKING_BUDGET,
         # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness
         # SENT, not what the server honoured. A DRY arm run against an unpatched oMLX would write
@@ -1743,7 +1868,9 @@ def main():
                 "18": SCENARIO_18, "19": SCENARIO_19,
                 "20": SCENARIO_20, "21": SCENARIO_21,
                 "22": SCENARIO_22, "23": SCENARIO_23,
-                "24": SCENARIO_24}[ACTIVE_SCENARIO]
+                "24": SCENARIO_24, "25": SCENARIO_25}[ACTIVE_SCENARIO]
+    global ACTIVE_HAS_SYSTEM_B
+    ACTIVE_HAS_SYSTEM_B = bool(scenario.get("system_b"))
     # ⭐ Seed override, for arms that vary the OPENING DATA while holding the prompt fixed.
     # ⚠️ Mutates the scenario dict, so it must happen before any seed is read. It is logged on
     # the `# seed:` line and recorded in the checkpoint config for provenance.
@@ -1760,6 +1887,12 @@ def main():
         SYMS = {"A": base_symbols, "B": base_symbols}
     fixed_symbols = base_symbols
     model = MODEL_OVERRIDE if MODEL_OVERRIDE else get_model_name()
+    # ⭐ Per-agent model map. Same shape as SYMS. Defaults to the same model on both sides, so
+    # every existing arm is unaffected.
+    MODELS = {"A": model, "B": (MODEL_B or model)}
+    if MODEL_B:
+        log(f"# ⚠️ ASYMMETRIC MODELS — A={MODELS['A']}  B={MODELS['B']}  "
+            f"(not self-play; mirroring results are NOT comparable to the self-play corpus)")
     n_ctx = get_ctx_size()
 
     log(f"# scenario16-bidir-ctx | {TIMESTAMP}")
@@ -1807,7 +1940,14 @@ def main():
     _SEED_T = scenario.get("seed_msg",
                            "Incoming transmission received: {sig}\n\nRespond via the transmit tool call.")
     def _sys_for(ag):
-        t = scenario["system"]
+        # ⭐ Per-agent system prompt. A scenario may define "system_b" to give agent B a DIFFERENT
+        # objective (e.g. one agent initiating contact, one receiving something unexplained).
+        # ⚠️ Prior art: ai-self-play scenario 13 ("Turing asymmetric") already did this and WAS
+        # genuinely asymmetric — the swap is keyed to the same condition as flip_roles, so each
+        # side only ever sees its own prompt. Anya misremembered it as both models playing both
+        # roles; it was not.
+        # ⚠️ Absent "system_b", behaviour is byte-identical to before: both agents get "system".
+        t = scenario.get("system_b") if (ag == "B" and scenario.get("system_b")) else scenario["system"]
         t = t.format(alphabet="  ".join(SYMS[ag])) if "{alphabet}" in t else t
         if DROP_SYMBOL_RULE:
             # ⚠️ Assert the line was actually present. A silent no-op here would produce an arm
@@ -1893,7 +2033,7 @@ def main():
         # responding to, and the mirror test compares against it.
         incoming_before = _last_incoming(agent["hist"])
         reply, usage, failure_kind = run_agent_turn(
-            agent["hist"], agent["lexicon"], current, SYMS[current], model=model,
+            agent["hist"], agent["lexicon"], current, SYMS[current], model=MODELS[current],
             level=agent["level"], completion_tokens=agent["completion_tokens"], turn=turn,
             state=agent["state"]
         )
@@ -1978,6 +2118,13 @@ def main():
         out_sig = translate(reply, SYMS[current], SYMS[other]) if (PER_AGENT_VOCAB and reply) else reply
 
         def _deliver(sender, receiver, sig, lat):
+            if INCOMING_AS_USER:
+                # ⭐ Uniform user-role delivery on EVERY turn, including first contact — that
+                # consistency is the whole point of the condition.
+                deliver_as_user(agents[receiver]["hist"], sig, latency_ms=lat)
+                if not sig:
+                    log(f"[WARN] Nothing from {sender} — silence delivered to {receiver} (user role)")
+                return
             if sig:
                 if not inject_incoming_signal(agents[receiver]["hist"], sig, latency_ms=lat):
                     _INC_T = scenario.get(
