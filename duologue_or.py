@@ -474,7 +474,7 @@ def tool_schema():
     State fields are `required`, which composes with FORCE_RETRY: a forced call must
     populate every one of them, so the state cannot be quietly skipped on the turns where
     the model is struggling — which are exactly the turns we most want it recorded."""
-    if not (STATE_BLOCK or DONE_OPT_OUT or TOOL_DESC_MODE != "control"):
+    if not (STATE_BLOCK or DONE_OPT_OUT or PREDICT_MODE or TOOL_DESC_MODE != "control"):
         return TOOL_SCHEMA
     schema = json.loads(json.dumps(TOOL_SCHEMA))   # deep copy; never mutate the constant
     # ⭐ Apply the tool-contract wording condition. "control" reproduces the constant exactly,
