@@ -2018,7 +2018,18 @@ def check_resume_config(saved, path):
             "Confirm scenario/vocab flags by hand against the original log header.")
         return
     now = current_config(ACTIVE_SCENARIO)
-    diff = [(k, saved.get(k), now.get(k)) for k in CONTAMINATING if saved.get(k) != now.get(k)]
+    # ⚠️ A key ABSENT from the saved config means the FEATURE DID NOT EXIST when that arm ran —
+    # not that it differed. Comparing missing-vs-False fired a false mismatch the first time a flag
+    # was added to CONTAMINATING after an arm was checkpointed (listen_mode/delay_control/
+    # predict_feedback vs e4-asym, 2026-08-08). That is worse than cosmetic: the natural response is
+    # RESUME_FORCE_CONFIG=1, which then masks a REAL mismatch.
+    # ⭐ Rule: absent + falsy-now = fine (the feature is off, exactly as it was). Absent + TRUTHY-now
+    # = a genuine mismatch, because you are switching on something the history never had.
+    def _differs(k):
+        if k not in saved:
+            return bool(now.get(k))
+        return saved.get(k) != now.get(k)
+    diff = [(k, saved.get(k, "<absent>"), now.get(k)) for k in CONTAMINATING if _differs(k)]
     if not diff:
         log(f"[RESUME] ✅ config gate passed — {len(CONTAMINATING)} contaminating settings match")
         return
