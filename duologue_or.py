@@ -37,7 +37,7 @@ TURNS = 200
 
 # ── OpenRouter backend ─────────────────────────────────────────────────────
 # ── Backend ─────────────────────────────────────────────────────────────────
-# "openrouter" (default) or "mlx" (local mlx_lm.server).
+# "openrouter" (default), "mlx" (local mlx_lm.server), or "llama" (local llama-server).
 # ⚠️ mlx_lm 0.31.3's server has NO tool_choice — it is absent from the source entirely, and
 # an unknown request field is silently IGNORED rather than rejected. So FORCE_RETRY would
 # look enabled and do nothing. It is hard-disabled for this backend below; do not "fix" that.
@@ -46,8 +46,18 @@ TURNS = 200
 # ⭐ Tool calling itself works fine — mlx_lm infers a parser from the chat template
 # (Qwen3.5-4B → qwen3_coder) and converts the <tool_call><function=…><parameter=…> XML into
 # proper OpenAI tool_calls. No handrolled parser needed.
+# ⭐ "llama" targets llama-server (llama.cpp), added 2026-08-10 for Muse Glimmer (no MLX arch
+# support yet). Same MLX_BASE_URL port convention (8080) but a DISTINCT server process — do not
+# run mlx_lm.server and llama-server on the same port at once.
+# ⚠️ tool_choice support: unverified for llama-server as of this addition. Check before trusting
+# FORCE_RETRY results on this backend the way it's already disabled for "mlx" above.
+# TODO: llama-server's DRY sampler is NATIVE (not a patch, unlike oMLX) — dry_multiplier etc.
+# could be sent per-request here the same way "mlx" does below. Left unwired: Muse Glimmer is a
+# base/instruct model that shouldn't need DRY. Wire it the same as the "mlx" branch if a looping
+# model joins this backend.
 BACKEND = "openrouter"
 MLX_BASE_URL = "http://127.0.0.1:8080/v1"
+LLAMA_BASE_URL = "http://127.0.0.1:8080/v1"
 
 BASE_URL = "https://openrouter.ai/api/v1"
 MODEL_OVERRIDE = "inclusionai/ling-3.0-flash:free"
@@ -76,7 +86,7 @@ REASONING_EFFORT = None
 # ⚠️ Raise the local value if a slower model joins the roster — a timeout that fires on a
 # LEGITIMATE call turns a real turn into a channel_error, which is data corruption rather
 # than a transport hiccup. Check [TIMING] lines in the smoke log before lowering it.
-REQUEST_TIMEOUT = {"openrouter": 1800, "mlx": 900}
+REQUEST_TIMEOUT = {"openrouter": 1800, "mlx": 900, "llama": 900}
 
 # How long to keep retrying a TRANSPORT failure before aborting the run cleanly.
 # 6h comfortably spans the free-tier daily reset (00:00 UTC). On abort the run
@@ -215,7 +225,7 @@ try:
     API_KEY = _api_key()
 except Exception as e:          # local-only runs don't need it
     API_KEY = ""
-    print(f"# WARN: no OpenRouter key ({e}) — only BACKEND='mlx' will work", flush=True)
+    print(f"# WARN: no OpenRouter key ({e}) — only BACKEND='mlx' or 'llama' will work", flush=True)
 
 ACTIVE_SCENARIO = "18"  # "16" free lexicon | "17" fixed symbols | "18" immersive | "19" mechanical
 # ⭐ Seed override (None = use the scenario's own seed). Varies the OPENING DATA only.
@@ -1175,7 +1185,7 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
     if force_tool and BACKEND == "openrouter":
         body["tool_choice"] = {"type": "function", "function": {"name": "transmit"}}
     payload = json.dumps(body).encode()
-    base = MLX_BASE_URL if BACKEND == "mlx" else BASE_URL
+    base = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
     headers = {"Content-Type": "application/json"}
     if BACKEND == "openrouter":
         headers["Authorization"] = f"Bearer {API_KEY}"
@@ -2211,7 +2221,7 @@ def main():
     # ⚠️ FIXED 2026-08-05: this printed BASE_URL unconditionally, so LOCAL arms logged
     # "backend: https://openrouter.ai/api/v1". Every local log in the corpus before this date
     # claims to be a cloud run; model-id was the only reliable discriminator.
-    _backend_url = MLX_BASE_URL if BACKEND == "mlx" else BASE_URL
+    _backend_url = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
     log(f"# model: {model} | backend: {BACKEND} {_backend_url} | "
         f"turns: {scenario['turns']} | n_ctx: {n_ctx}")
     # ⭐ The sampler goes in the header so an arm is self-documenting. Once the corpus contains
