@@ -64,6 +64,18 @@ MODEL_OVERRIDE = "inclusionai/ling-3.0-flash:free"
 N_CTX = 262144        # model's full window; trimming ladder ~never fires
 MAX_TOKENS = 8000     # total budget: reasoning + content TOGETHER
 REASONING_MAX = 3000  # fenced thinking budget, leaves ~5k for the tool call
+# ⚠️⚠️ SUSPECTED ROOT CAUSE of intermittent reasoning-budget failures across the corpus
+# (2026-08-10, found via STREAM_DEBUG on Laguna S 2.1). `reasoning.max_tokens` only fences
+# the `reasoning` API field — some models put their thinking-out-loud narrative in `content`
+# instead, INCONSISTENTLY turn to turn (confirmed live: Laguna used `reasoning` for turns 0-3,
+# bare `content` for turn 4, same conversation, same model, same request shape). When that
+# happens REASONING_MAX has nothing to bind to and the turn is bounded only by the much
+# looser MAX_TOKENS instead. Likely mechanism: EVERY hist.append({"role":"assistant",...})
+# site flattens rc+content into one plain "content" string with no field distinguishing
+# reasoning from final answer — so a model looking back at its own prior turns has no signal
+# that reasoning was ever a separate channel, and may drift toward putting it in content too.
+# Not proven causal, but structurally sound and worth checking against past "budget just
+# didn't work this time" observations before assuming those were something else.
 # Valid values (from OpenRouter's UI): max | xhigh | high | medium | low | minimal | none.
 # When set, the reasoning object sends ONLY `effort` — REASONING_MAX is not sent, so the
 # thinking budget is unfenced and `effort` is the sole lever. ⚠️ Measured inert on
@@ -349,6 +361,20 @@ PREDICTIONS = []     # [{turn, predictor, expected, actual, exact, first, symbol
 # Set in main() from the active scenario; provenance only (records whether B ran a different
 # system prompt). ⚠️ It IS in CONTAMINATING via the scenario key itself.
 ACTIVE_HAS_SYSTEM_B = False
+# ⭐ Streaming debug mode (2026-08-10). Off by default so a bare arm's request stays
+# byte-identical to the corpus. When on, `ask_with_tool` reads the response as SSE and live-logs
+# reasoning fragments to LOG as they arrive (LOG only — READLOG keeps its curated shape, see
+# read_log()'s own docstring). Tool-call args are NEVER live-logged: they only get written once
+# fully reassembled, same trust boundary as the non-streaming path. Reconstructs the exact same
+# dict shape ask_with_tool already expects from json.load(), so nothing downstream of that call
+# needs to know streaming happened. ⚠️ Per-backend quirks handled inside _stream_and_accumulate:
+#   openrouter: reasoning in `delta.reasoning` (not reasoning_content); leading SSE comment line
+#     (": OPENROUTER PROCESSING"); TWO finish chunks, the second carries `usage` — last one wins.
+#   llama/oMLX: `delta.reasoning_content`. oMLX also sends a leading {"model":"keepalive"} chunk
+#     to skip, and its tool-call args arrive WHOLE in one chunk rather than fragmented — handled
+#     for free since whole-in-one-chunk is just a one-fragment case of the general accumulator.
+STREAM_DEBUG = False
+
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
 THINKING_BUDGET = None
@@ -411,6 +437,19 @@ def log_file(text):
         except Exception:
             pass
 
+def log_stream(text):
+    """Live-append a raw text fragment with NO added newline — for STREAM_DEBUG, so
+    consecutive reasoning/content deltas concatenate into continuous flowing text as they
+    arrive, instead of one line per fragment. LOG/ICLOUD only — see read_log_stream() for
+    the READLOG equivalent."""
+    for path in (LOG, ICLOUD):
+        try:
+            with open(path, "a") as f:
+                f.write(text)
+                f.flush()
+        except Exception:
+            pass
+
 def read_log(text):
     """Clean reading log: turn header, what came in, the reasoning, what went out.
 
@@ -423,6 +462,22 @@ def read_log(text):
         try:
             with open(path, "a") as f:
                 f.write(text + "\n")
+                f.flush()
+        except Exception:
+            pass
+
+def read_log_stream(text):
+    """Live-append a raw text fragment to READLOG, no added newline — same idea as
+    log_stream() but for the curated log. Reasoning and content only: tool calls are NEVER
+    routed here, since read_log's own turn-summary format parses/renders them separately
+    (the "OUT: -> message" line) and streaming the raw args would duplicate/conflict with
+    that. Set to None to disable, same as read_log()."""
+    for path in (READLOG, READLOG_ICLOUD):
+        if not path:
+            continue
+        try:
+            with open(path, "a") as f:
+                f.write(text)
                 f.flush()
         except Exception:
             pass
@@ -1090,6 +1145,105 @@ def _lp_colored(lp_content):
 
     return "".join(_color(lp) + tok for tok, lp in entries) + _ANSI_RESET
 
+def _stream_and_accumulate(req, timeout):
+    """Read an SSE chat-completion stream and reassemble it into the exact dict shape
+    ask_with_tool already expects from json.load() on the non-streaming path — so nothing
+    downstream of that call needs to know streaming happened. See STREAM_DEBUG's comment
+    for the per-backend quirks this reconciles (reasoning field name, keepalive/comment
+    lines, double-finish-chunk, whole-vs-fragmented tool-call args).
+
+    Live-logs reasoning fragments to LOG as they arrive via log_stream(). Tool-call args
+    are accumulated silently and only surface once fully reassembled below."""
+    reasoning_key = "reasoning" if BACKEND == "openrouter" else "reasoning_content"
+    reasoning_parts, content_parts = [], []
+    tool_frags = {}     # index -> {"id":, "name":, "args": [...]}
+    finish_reason, resp_id, provider, usage = None, None, None, {}
+
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue        # skips ": OPENROUTER PROCESSING" and blank keep-alive lines
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if chunk.get("model") == "keepalive":
+                continue        # oMLX-specific queue ping, carries no data
+            if chunk.get("id"):
+                resp_id = chunk["id"]
+            if chunk.get("provider"):
+                provider = chunk["provider"]
+            if chunk.get("usage"):
+                usage = chunk["usage"]     # last one wins — OpenRouter sends two finish chunks
+
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+
+            frag = delta.get(reasoning_key)
+            if frag:
+                reasoning_parts.append(frag)
+                if STREAM_DEBUG:
+                    log_stream(frag)
+                    read_log_stream(frag)
+                    print(frag, end="", flush=True)   # raw stdout — only meaningful when run
+                                                        # directly in a foreground terminal
+            content_frag = delta.get("content")
+            if content_frag:
+                content_parts.append(content_frag)
+                # ⚠️ Some models/providers put their "thinking out loud" narrative in `content`
+                # instead of `reasoning`, inconsistently turn to turn (confirmed empirically on
+                # Laguna S 2.1 — turns 0-3 used `reasoning`, turn 4 used bare `content` for the
+                # same kind of text). Live-print/log BOTH fields, or a reasoning-light turn goes
+                # silent on screen even though real generation is streaming under the hood.
+                if STREAM_DEBUG:
+                    log_stream(content_frag)
+                    read_log_stream(content_frag)
+                    print(content_frag, end="", flush=True)
+
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                slot = tool_frags.setdefault(idx, {"id": None, "name": None, "args": []})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] = fn["name"]
+                if fn.get("arguments"):
+                    slot["args"].append(fn["arguments"])
+
+            if choices[0].get("finish_reason"):
+                finish_reason = choices[0]["finish_reason"]
+
+    if STREAM_DEBUG and (reasoning_parts or content_parts):
+        log_stream("\n")    # closes out the live-streamed block before the turn's normal log lines
+        read_log_stream("\n")
+        print(flush=True)
+
+    tool_calls = [
+        {"id": s["id"], "type": "function",
+         "function": {"name": s["name"], "arguments": "".join(s["args"])}}
+        for s in tool_frags.values()
+    ]
+    return {
+        "id": resp_id,
+        "provider": provider,
+        "usage": usage,
+        "choices": [{
+            "finish_reason": finish_reason,
+            "message": {
+                reasoning_key: "".join(reasoning_parts),
+                "content": "".join(content_parts),
+                "tool_calls": tool_calls,
+            },
+        }],
+    }
+
 def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
     """POST to OpenRouter with transmit tool.
     Returns (rc, hist_content, tool_calls, lp_summary, lp_colored, usage).
@@ -1184,6 +1338,13 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
             body["top_logprobs"] = 1
     if force_tool and BACKEND == "openrouter":
         body["tool_choice"] = {"type": "function", "function": {"name": "transmit"}}
+    # ⚠️ STREAM_DEBUG rollout is per-backend, not a single global switch — see STREAM_DEBUG's
+    # comment for why (each backend has its own SSE quirks, wired in one at a time and tested
+    # in isolation). Currently supported: openrouter. Extend this condition as llama/mlx land.
+    _streaming = STREAM_DEBUG and BACKEND == "openrouter"
+    if _streaming:
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
     payload = json.dumps(body).encode()
     base = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
     headers = {"Content-Type": "application/json"}
@@ -1193,8 +1354,12 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
     _t0 = time.perf_counter()
     # .get with the generous default: an unknown backend must never inherit the SHORT
     # ceiling — a false timeout is data corruption, a slow one is only wasted minutes.
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT.get(BACKEND, 1800)) as r:
-        d = json.load(r)
+    _timeout = REQUEST_TIMEOUT.get(BACKEND, 1800)
+    if _streaming:
+        d = _stream_and_accumulate(req, _timeout)
+    else:
+        with urllib.request.urlopen(req, timeout=_timeout) as r:
+            d = json.load(r)
     _elapsed = time.perf_counter() - _t0
 
     # footgun #9: id + provider are the ONLY route to per-call forensics later

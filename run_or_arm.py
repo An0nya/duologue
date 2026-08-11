@@ -115,6 +115,9 @@ if "--state-block" in ARGV_FLAGS:
     D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
 if "--no-logprobs" in ARGV_FLAGS:
     D.USE_LOGPROBS = False
+if "--stream" in ARGV_FLAGS:
+    # ⚠️ Currently wired for openrouter only — see STREAM_DEBUG's comment in duologue_or.py.
+    D.STREAM_DEBUG = True
 if "--thinking-budget" in ARGV_FLAGS:
     # ⚠️ oMLX/mlx backend only; ignored on OpenRouter (which uses reasoning.max_tokens).
     D.THINKING_BUDGET = int(ARGV_FLAGS["--thinking-budget"])
