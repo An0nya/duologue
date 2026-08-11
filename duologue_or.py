@@ -1158,6 +1158,15 @@ def _stream_and_accumulate(req, timeout):
     reasoning_parts, content_parts = [], []
     tool_frags = {}     # index -> {"id":, "name":, "args": [...]}
     finish_reason, resp_id, provider, usage = None, None, None, {}
+    # ⚠️ FILE writes are buffered until a real newline shows up, then flushed as one line —
+    # NOT per-fragment like stdout below. Console.app (and presumably other GUI log viewers)
+    # renders one line PER WRITE/FLUSH EVENT regardless of whether the bytes contain a `\n`,
+    # so per-fragment flushing broke words across lines there even though the file itself was
+    # always byte-correct (confirmed 2026-08-10 via cat -et — tail -f was never affected, only
+    # Console.app's rendering). This trades token-level file granularity for correct rendering;
+    # stdout is untouched and still updates per-fragment for a foreground terminal. To change
+    # the trigger later (e.g. every N chars instead of on newline), this is the only place.
+    _line_buf = ""
 
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
@@ -1189,10 +1198,13 @@ def _stream_and_accumulate(req, timeout):
             if frag:
                 reasoning_parts.append(frag)
                 if STREAM_DEBUG:
-                    log_stream(frag)
-                    read_log_stream(frag)
                     print(frag, end="", flush=True)   # raw stdout — only meaningful when run
                                                         # directly in a foreground terminal
+                    _line_buf += frag
+                    if "\n" in _line_buf:
+                        ready, _, _line_buf = _line_buf.rpartition("\n")
+                        log_stream(ready + "\n")
+                        read_log_stream(ready + "\n")
             content_frag = delta.get("content")
             if content_frag:
                 content_parts.append(content_frag)
@@ -1202,9 +1214,12 @@ def _stream_and_accumulate(req, timeout):
                 # same kind of text). Live-print/log BOTH fields, or a reasoning-light turn goes
                 # silent on screen even though real generation is streaming under the hood.
                 if STREAM_DEBUG:
-                    log_stream(content_frag)
-                    read_log_stream(content_frag)
                     print(content_frag, end="", flush=True)
+                    _line_buf += content_frag
+                    if "\n" in _line_buf:
+                        ready, _, _line_buf = _line_buf.rpartition("\n")
+                        log_stream(ready + "\n")
+                        read_log_stream(ready + "\n")
 
             for tc in delta.get("tool_calls") or []:
                 idx = tc.get("index", 0)
@@ -1221,6 +1236,9 @@ def _stream_and_accumulate(req, timeout):
                 finish_reason = choices[0]["finish_reason"]
 
     if STREAM_DEBUG and (reasoning_parts or content_parts):
+        if _line_buf:   # trailing partial line with no closing \n yet — flush what's left
+            log_stream(_line_buf)
+            read_log_stream(_line_buf)
         log_stream("\n")    # closes out the live-streamed block before the turn's normal log lines
         read_log_stream("\n")
         print(flush=True)
@@ -1340,11 +1358,12 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
         body["tool_choice"] = {"type": "function", "function": {"name": "transmit"}}
     # ⚠️ STREAM_DEBUG rollout is per-backend, not a single global switch — see STREAM_DEBUG's
     # comment for why (each backend has its own SSE quirks, wired in one at a time and tested
-    # in isolation). Currently supported: openrouter. Extend this condition as llama/mlx land.
-    _streaming = STREAM_DEBUG and BACKEND == "openrouter"
+    # in isolation). Currently supported: openrouter, llama. Extend this condition as mlx lands.
+    _streaming = STREAM_DEBUG and BACKEND in ("openrouter", "llama")
     if _streaming:
         body["stream"] = True
-        body["stream_options"] = {"include_usage": True}
+        body["stream_options"] = {"include_usage": True}   # llama-server includes usage in the
+                                                              # final chunk regardless; harmless here
     payload = json.dumps(body).encode()
     base = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
     headers = {"Content-Type": "application/json"}
@@ -1972,6 +1991,14 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     """Run one agent turn. Updates hist in place. Returns (reply, usage)."""
     incoming = _last_incoming(hist)
     stamp = datetime.datetime.now().strftime('%H:%M:%S')
+    # ⚠️ Written BEFORE the call, not after, when STREAM_DEBUG is on: read_log_stream() writes
+    # live DURING _call_agent(), so if the turn header waited until the turn fully completed (the
+    # non-streaming behavior below), every turn's reasoning would land in READLOG one step ahead
+    # of its own "IN:" line — reads as [turn N reasoning][turn N header][turn N+1 reasoning]...
+    # (found 2026-08-10 on a real qwen3.5-9b arm). The late read_log() call further down skips
+    # re-writing this same header when it's already been written here.
+    if STREAM_DEBUG:
+        read_log(f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n{'='*72}\n")
     rc, hist_content, tool_calls, lp, lp_colored, failed, usage = _call_agent(
         hist, label, model=model, level=level, completion_tokens=completion_tokens)
 
@@ -2014,8 +2041,14 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
         return "", {}, "transport"
 
     plain = re.sub(r'\x1b\[[0-9;]*m', '', lp_colored) if lp_colored else hist_content
-    log_file(f"[response {label}]\n{plain}\n")
-    print(f"[response {label}]\n{lp_colored or hist_content}\n")
+    # ⚠️ Same duplication the READLOG fix already covers (2026-08-10): when STREAM_DEBUG already
+    # live-streamed this text to LOG via log_stream(), don't dump it again here verbatim. Keep
+    # the dump when lp_colored is present though — that's genuinely new information (per-token
+    # logprob coloring), not available from the raw SSE stream, so it's not a pure repeat.
+    _already_streamed = STREAM_DEBUG and (rc or hist_content) and not lp_colored
+    if not _already_streamed:
+        log_file(f"[response {label}]\n{plain}\n")
+        print(f"[response {label}]\n{lp_colored or hist_content}\n")
 
     reply = ""
     warnings = []
@@ -2181,8 +2214,20 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
         # what it sent, what it chose to carry forward. The last one is the experiment.
         state_txt = "\nSTATE:\n" + "\n".join(
             f"  {k}: {v or '—'}" for k, v in state.items())
-    read_log(f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n{'='*72}\n\n"
-             f"{(rc or hist_content or '[no reasoning returned]').strip()}\n\nOUT: {outcome}\n{state_txt}")
+    # ⚠️ When STREAM_DEBUG already live-streamed this turn's reasoning/content to READLOG via
+    # read_log_stream(), don't repeat it here — that was the exact same text, verbatim, and
+    # would duplicate every turn (found 2026-08-10 on a real qwen3.5-9b arm). Only fall back to
+    # showing it here (or the placeholder) when nothing was streamed live to begin with. The
+    # header+IN block was ALSO already written early, before _call_agent(), in that same case
+    # (see the comment there) — so this becomes OUT/STATE-only, appended right after the live
+    # stream instead of duplicating the turn marker a second time out of order.
+    _already_streamed = STREAM_DEBUG and (rc or hist_content)
+    if _already_streamed:
+        read_log(f"\nOUT: {outcome}\n{state_txt}")
+    else:
+        read_log(f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n{'='*72}\n\n"
+                 f"{(rc or hist_content or '[no reasoning returned]').strip()}\n\n"
+                 f"OUT: {outcome}\n{state_txt}")
 
     return reply, usage, ("done" if done_flag[0] else None)
 
