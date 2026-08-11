@@ -124,6 +124,11 @@ if "--state-block" in ARGV_FLAGS:
     D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
 if "--no-logprobs" in ARGV_FLAGS:
     D.USE_LOGPROBS = False
+if "--verbose-reject" in ARGV_FLAGS:
+    # ⭐ Put the harness's own rejection diagnosis (which characters, which classes) into the
+    # payload the model reads, instead of only into the log.
+    # ⚠️ CONTAMINATING and it makes the environment MORE helpful — off = the corpus's behaviour.
+    D.VERBOSE_REJECT = True
 if "--split-reasoning" in ARGV_FLAGS:
     # ⭐ Store reasoning and content as separate history fields instead of one merged string.
     # ⚠️ OPT-IN PER MODEL — only enable on a model whose chat template actually reads

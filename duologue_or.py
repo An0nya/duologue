@@ -393,6 +393,28 @@ STREAM_DEBUG = False
 # Nothing else has been checked. Off = byte-identical to the pre-2026-08-11 corpus.
 SPLIT_REASONING = False
 
+# ⭐⭐ VERBOSE_REJECT (2026-08-11) — tell the model WHICH characters were illegal, not just that
+# something was.
+#
+# Motivating observation (Maple, maple-split-smoke, turn 0): Maple sent prose in `message`, was
+# rejected, and its retry reasoning shows it REGISTERED the rejection but MISDIAGNOSED it —
+# *"the error says 'signal contains invalid segments' but then lists the permitted segments which
+# are exactly our 8 symbols. This is confusing."* It recovered by falling back to a single-symbol
+# probe, i.e. by conservatism, not by identifying its error. The harness had already computed the
+# exact answer (`classes=['ascii_substitute','digit','prose','punctuation'] bad='-.8ARabcde…'`)
+# and logged it — but the tool payload only ever carried a generic reason plus the permitted list.
+# The diagnosis existed and was withheld at the last step.
+#
+# ⚠️ THIS DELIBERATELY REVERSES classify_rejection's "logging only — never admits anything" rule
+# (Anya, 2026-08-08), which is why it is a FLAG and not a fix. Off = byte-identical payloads to
+# the whole corpus. The argument for allowing it at all: the rejection channel ALREADY speaks
+# English at the model ("Transmission rejected — signal contains invalid segments") and already
+# lists `permitted_segments`, so naming the offending characters is a difference of degree. The
+# argument against: it makes the environment a debugger, and a model that never has to work out
+# what went wrong is not demonstrating the thing we are trying to observe.
+# ⚠️ CONTAMINATING — changes what the model reads. Asserted on resume.
+VERBOSE_REJECT = False
+
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
 THINKING_BUDGET = None
@@ -1857,7 +1879,12 @@ _ASCII_ARROW = set("<>^v|/\\-_")
 _STRUCTURAL = set(" \t\n\r") | {"⇥", "↵", "¶"}
 
 def classify_rejection(message, legal):
-    """Classify WHY a transmission fell outside the alphabet. Logging only — never admits anything.
+    """Classify WHY a transmission fell outside the alphabet.
+
+    ⚠️ NO LONGER LOGGING-ONLY AS OF 2026-08-11: under VERBOSE_REJECT the characters and classes
+    computed here are placed in the rejection payload the MODEL reads. Off (the default) restores
+    the original rule — logging only, never admits anything. A heuristic that only mislabelled a
+    note now mislabels an input, so read VERBOSE_REJECT's comment before changing the categories.
 
     ⭐ WHY THIS EXISTS (Anya, 2026-08-08): every guardrail in this harness is a fossil of a model
     going outside the box, and each one added removes the ability to observe that behaviour again.
@@ -2237,12 +2264,21 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 allowed_str = (" ".join(fixed_symbols) if fixed_symbols
                                else ", ".join(sorted(k for k in lexicon if k)))
                 hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
-                _append_tool_response(hist, tool_calls, {
+                _reject_payload = {
                     "status": "rejected",
                     "sent": reply,
                     "reason": "Transmission rejected — signal contains invalid segments.",
                     "permitted_segments": allowed_str
-                })
+                }
+                # ⭐ VERBOSE_REJECT: hand back the diagnosis the harness already computed. Sent as
+                # the raw characters plus the heuristic classes — NOT as advice on what to do
+                # instead, which would be the harness playing the game for the model.
+                # ⚠️ `classes` are heuristics (see classify_rejection) and are surfaced to the
+                # MODEL here, not just the log — a mislabel now changes behaviour, not just notes.
+                if VERBOSE_REJECT:
+                    _reject_payload["invalid_segments"] = " ".join(_bad)
+                    _reject_payload["invalid_kinds"] = ", ".join(_cats)
+                _append_tool_response(hist, tool_calls, _reject_payload)
                 reply, retry_failed, usage = _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_tokens)
                 if retry_failed:
                     warnings.append("retry also failed")
@@ -2352,6 +2388,10 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # a split arm without the flag would re-merge the history mid-run and silently
                  # change the experiment — the exact class this tuple exists to catch.
                  "split_reasoning",
+                 # ⭐ Rewrites the REJECTION FEEDBACK. Resuming a verbose arm without the flag
+                 # would silently make the environment less informative mid-run — and the
+                 # rejection channel is a discovery mechanism, so that changes the experiment.
+                 "verbose_reject",
                  # all three change the SCHEMA or delivery semantics
                  "listen_mode", "listen_prime", "delay_control", "predict_feedback",
                  # ⚠️ predict_mode adds a REQUIRED `expect` field to the tool schema, so resuming
@@ -2397,6 +2437,8 @@ def current_config(scenario_key):
         "delay_control": DELAY_CONTROL,
         # ⭐ Changes what the model READS BACK as its own history — contaminating, asserted below.
         "split_reasoning": SPLIT_REASONING,
+        # ⭐ Changes the CONTENT of the rejection the model reads — contaminating, asserted below.
+        "verbose_reject": VERBOSE_REJECT,
         # ⚠️ Provenance only. Recorded from 2026-08-11 because the corpus had NO way to say which
         # arms were streamed — `stream` was absent from all 35 recorded config keys across 158
         # state files, so a streaming bug could never be scoped to the arms it affected.
