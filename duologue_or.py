@@ -1358,8 +1358,8 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
         body["tool_choice"] = {"type": "function", "function": {"name": "transmit"}}
     # ⚠️ STREAM_DEBUG rollout is per-backend, not a single global switch — see STREAM_DEBUG's
     # comment for why (each backend has its own SSE quirks, wired in one at a time and tested
-    # in isolation). Currently supported: openrouter, llama. Extend this condition as mlx lands.
-    _streaming = STREAM_DEBUG and BACKEND in ("openrouter", "llama")
+    # in isolation). Currently supported: openrouter, llama, mlx.
+    _streaming = STREAM_DEBUG and BACKEND in ("openrouter", "llama", "mlx")
     if _streaming:
         body["stream"] = True
         body["stream_options"] = {"include_usage": True}   # llama-server includes usage in the
