@@ -93,6 +93,15 @@ if "--mlx" in ARGV_FLAGS:
     # so leaving FORCE_RETRY on would report forcing that never happened.
     D.FORCE_RETRY = False
 
+if "--llama" in ARGV_FLAGS:
+    D.BACKEND = "llama"
+    if ARGV_FLAGS["--llama"] is not True:
+        D.LLAMA_BASE_URL = ARGV_FLAGS["--llama"]
+    # ⚠️ Same reason as --mlx above: tool_choice is only ever sent for BACKEND=="openrouter" (see
+    # duologue_or.py), so llama-server never gets a forced call either. Unverified generally as
+    # of 2026-08-10 — see STREAM_DEBUG's comment.
+    D.FORCE_RETRY = False
+
 D.MODEL_OVERRIDE = model
 D.N_CTX = model_ctx(model) if D.BACKEND == "openrouter" else 32768
 if pos(3): D.MAX_TOKENS = int(pos(3))
@@ -115,6 +124,13 @@ if "--state-block" in ARGV_FLAGS:
     D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
 if "--no-logprobs" in ARGV_FLAGS:
     D.USE_LOGPROBS = False
+if "--split-reasoning" in ARGV_FLAGS:
+    # ⭐ Store reasoning and content as separate history fields instead of one merged string.
+    # ⚠️ OPT-IN PER MODEL — only enable on a model whose chat template actually reads
+    # `reasoning_content` on history messages (verified: Muse Glimmer. Nothing else checked).
+    # A template that ignores it drops the reasoning entirely. See duologue_or.py's
+    # SPLIT_REASONING comment.
+    D.SPLIT_REASONING = True
 if "--stream" in ARGV_FLAGS:
     # ⚠️ Wired for openrouter and llama — see STREAM_DEBUG's comment in duologue_or.py.
     D.STREAM_DEBUG = True
