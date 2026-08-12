@@ -461,17 +461,22 @@ SUMMARY_REASONING_MAX = 300
 # worked out it was being rejected; a note saying "my transmission was refused" is exactly the
 # thing worth surviving a trim.
 # ⚠️ Wording is load-bearing and was revised after measuring a 42% junk rate on the first arms:
-#   · "The channel is closed" / "no transmission is possible" — suppresses the reflex to emit a
-#     tool call, which was 21 of 26 junk notes. In-universe, because for cache reuse this sits at
-#     the END of the chain where an out-of-fiction instruction reads as part of the scenario.
+#   · "not a transmission — nothing you write here is sent" — suppresses the reflex to emit a tool
+#     call (21 of 26 junk notes) WITHOUT asserting anything false about the world.
+#   ⛔⛔ NEVER ASSERT A FALSE ENVIRONMENT FACT HERE. The first version said "the channel is closed
+#     until the next window opens, and no transmission is possible right now." Under `eager` the
+#     agent reads its own notes back as its past reasoning, absorbed that fiction, and began
+#     planning around a closed channel WHILE TRANSMITTING EVERY TURN. Measured 2026-08-12, clean
+#     dose-response: control 0/47 turns, lazy (level 0, no substitution) 0/75, lagged 3/54 (6%),
+#     eager 31/77 (40%). Zero where nothing is substituted. The prompt describes the TASK only.
 #   · "Write only the entry itself" — stops the model echoing these instructions back as its note.
 #   · Framed as the operator's own record, never as an instruction from outside, to avoid the
 #     "this is a meta-instruction from the simulation" break.
 SUMMARY_PROMPT = (
-    "END OF CYCLE — the channel is closed until the next window opens, and no transmission is "
-    "possible right now. Write your own station log entry for this cycle: what you concluded, and "
-    "what you intend to try when the channel reopens. Two sentences at most, in plain language "
-    "rather than channel symbols. Write only the entry itself.")
+    "STATION LOG. Record your own entry for the cycle just completed: what you concluded, and "
+    "what you intend to try next. Two sentences at most, in plain language rather than channel "
+    "symbols. This is a written record, not a transmission — nothing you write here is sent. "
+    "Write only the entry itself.")
 
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
@@ -2186,6 +2191,13 @@ def _junk_note(note):
         return "echoed the prompt"
     if re.search(r"meta-instruction|the simulation|the system is asking me", low):
         return "broke frame"
+    # ⛔ Contamination guard: a note claiming the channel is closed/reopening becomes the agent's
+    # own past reasoning under `eager`, and it then plans around a channel state that is false.
+    # Belt-and-braces with the prompt rewrite — if the model invents this framing anyway, the note
+    # must not enter history. See SUMMARY_PROMPT's comment for the measured dose-response.
+    if re.search(r"channel is closed|channel to reopen|channel reopens|next window|"
+                 r"when the channel (re)?opens|no transmission is possible", low):
+        return "closed-channel fiction"
     if len(s) < 40:
         return f"too short ({len(s)} ch)"
     return None
