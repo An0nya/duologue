@@ -130,6 +130,42 @@ def main():
     if kept_old != 0:
         failures.append("PRE-FIX MODULE preserved state fields — reference does not show the bug")
 
+    # ---- POST_TURN_SUMMARY: the three arms must actually differ, and OFF must be inert ----
+    # ⚠️ Built on a synthetic 25-turn history on purpose: this checks the SUBSTITUTION LOGIC, and
+    # the real recorded arms predate the feature so they carry no notes to substitute.
+    synth=[{"role":"system","content":"sys"}]
+    for t in range(25):
+        synth.append({"role":"assistant","content":"","reasoning_content":f"RAW{t} "*40,
+                      "tool_calls":[{"id":f"c{t}","function":{"name":"transmit",
+                      "arguments":'{"message":"x","lexicon":"L","confirmed":"C","open":"O","sent":"S"}'}}]})
+        synth.append({"role":"tool","tool_call_id":f"c{t}","content":'{"status":"transmitted"}'})
+    notes={str(i):f"NOTE-{i}" for i,m in enumerate(synth) if m.get("role")=="assistant"}
+    D.SPLIT_REASONING=True
+    def _shape(mode, summaries=notes, lvl=1):
+        D.SUMMARY_MODE=mode
+        out=D.build_send_history(synth, lvl, [300]*25, summaries=summaries)
+        return [(m.get("reasoning_content") or "") for m in out if m.get("role")=="assistant"]
+    D.POST_TURN_SUMMARY=False
+    off=_shape("lazy")
+    if any(v.startswith("NOTE") for v in off):
+        failures.append("POST_TURN_SUMMARY OFF still substituted notes — corpus contaminated")
+    D.POST_TURN_SUMMARY=True
+    counts={m: sum(1 for v in _shape(m) if v.startswith("NOTE")) for m in ("lazy","eager","lagged")}
+    print(f"\nsummary substitution counts of 25 (lvl1, keep_full=20): {counts}")
+    if counts["lazy"] != 5:
+        failures.append(f"lazy should substitute exactly the 5 turns outside keep_full, got {counts['lazy']}")
+    if counts["eager"] != 24:
+        failures.append(f"eager should substitute all but the newest turn (24), got {counts['eager']}")
+    if counts["lagged"] != 25 - D.SUMMARY_LAG:
+        failures.append(f"lagged should substitute 25-SUMMARY_LAG={25-D.SUMMARY_LAG}, got {counts['lagged']}")
+    # ⭐ partial coverage must DEGRADE to trimming, never blank a turn
+    part=_shape("eager", summaries={k:v for k,v in list(notes.items())[:3]})
+    if any(v=="" for v in part):
+        failures.append("partial summary coverage produced EMPTY reasoning — text was lost")
+    print(f"partial coverage (3 notes): {sum(1 for v in part if v.startswith('NOTE'))} substituted, "
+          f"{sum(1 for v in part if v=='')} blanked (must be 0)")
+    D.POST_TURN_SUMMARY=False
+
     print()
     for f in failures:
         print("FAIL:", f)

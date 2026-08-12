@@ -129,6 +129,22 @@ if "--verbose-reject" in ARGV_FLAGS:
     # payload the model reads, instead of only into the log.
     # ⚠️ CONTAMINATING and it makes the environment MORE helpful — off = the corpus's behaviour.
     D.VERBOSE_REJECT = True
+if "--post-turn-summary" in ARGV_FLAGS:
+    # ⭐ After each turn the agent writes a short in-universe "station log" note; that note then
+    # replaces its raw reasoning in history instead of head/tail truncation.
+    # ⚠️ CONTAMINATING. Costs a SECOND model call per turn — negligible on Maple, painful on
+    # a slow local model.
+    D.POST_TURN_SUMMARY = True
+# ⭐ Which turns read as their note: lazy (only where the trimmer would have cut — the single
+# variable arm, comparable to the corpus) | eager (every turn but the newest; the model never
+# re-reads its own raw reasoning) | lagged (raw for the last --summary-lag turns).
+if "--summary-mode" in ARGV_FLAGS:
+    _sm = ARGV_FLAGS["--summary-mode"]
+    assert _sm in ("lazy", "eager", "lagged"), \
+        f"--summary-mode must be lazy|eager|lagged, got {_sm!r}"
+    D.SUMMARY_MODE = _sm
+if "--summary-lag" in ARGV_FLAGS:
+    D.SUMMARY_LAG = int(ARGV_FLAGS["--summary-lag"])
 if "--split-reasoning" in ARGV_FLAGS:
     # ⭐ Store reasoning and content as separate history fields instead of one merged string.
     # ⚠️ OPT-IN PER MODEL — only enable on a model whose chat template actually reads

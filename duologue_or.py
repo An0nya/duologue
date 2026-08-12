@@ -415,6 +415,46 @@ SPLIT_REASONING = False
 # ⚠️ CONTAMINATING — changes what the model reads. Asserted on resume.
 VERBOSE_REJECT = False
 
+# ⭐⭐⭐ POST_TURN_SUMMARY (2026-08-12) — the agent writes a short note about the turn it just
+# finished, and that note replaces its raw reasoning in history instead of head/tail truncation.
+#
+# Why this rather than ranking which turns to cut: a night spent testing 6 labelers (deepseek-v4-
+# flash, bonsai-1bit, maple, laguna-s, lightning, ling-tiny) found exactly ONE that could rank turns
+# coherently, and it was a Sonnet-class cloud model. But EVERY model tested could accurately
+# summarise a turn it had just made — including Bonsai, which could not judge one. So this builds on
+# the abundant capability, not the scarce one. It also writes the note when the model has the most
+# context it will ever have about that turn: immediately after making it.
+#
+# ⭐ CACHE: the probe appends to the EXACT trimmed history the turn just used, so it prefix-extends
+# what the server already cached — you pay for the summary tokens, not a re-prefill.
+# ⚠️ Only true at level 0. Once trimming fires, every turn's prompt differs mid-sequence from the
+# last one and the cache is lost from the trim point regardless (Anya: "trimming old turns fucks up
+# the caching hit rate, so nbd").
+#
+# ⚠️ The probe is IN-UNIVERSE ("station log"), because for cache reuse it must sit at the end of the
+# chain, where an out-of-fiction instruction would be read as part of the scenario. It says the note
+# is NOT transmitted — without that a model may try to encode it into the alphabet.
+#
+# SUMMARY_MODE:
+#   lazy   — summary swapped in ONLY where the trimmer would otherwise cut. The single-variable arm;
+#            the only one comparable to the existing corpus, since below the trim threshold it is
+#            byte-identical to today.
+#   eager  — every past turn but the most recent reads as its summary. The model NEVER re-reads its
+#            own raw reasoning. Not comparable to the corpus — a new baseline, not a variant.
+#   lagged — raw for the last SUMMARY_LAG turns, summary before that.
+# ⚠️ ALL THREE ARE CONTAMINATING. Asserted on resume.
+POST_TURN_SUMMARY  = False
+SUMMARY_MODE       = "lazy"      # lazy | eager | lagged
+SUMMARY_LAG        = 5           # `lagged` only: turns kept raw before summaries take over
+SUMMARY_MAX_TOKENS = 200
+# ⭐ Summaries are written for FAILED turns too (rejections, channel errors). Maple never once
+# worked out it was being rejected; a note saying "my transmission was refused" is exactly the
+# thing worth surviving a trim.
+SUMMARY_PROMPT = (
+    "STATION LOG — end of cycle. Record a brief operator note for your own records: what you "
+    "concluded this cycle, and what you intend to try next. Two sentences at most. "
+    "This note is NOT transmitted and costs you nothing on the channel.")
+
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
 THINKING_BUDGET = None
@@ -1328,7 +1368,7 @@ def _stream_and_accumulate(req, timeout):
         }],
     }
 
-def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
+def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_tools=False):
     """POST to OpenRouter with transmit tool.
     Returns (rc, hist_content, tool_calls, lp_summary, lp_colored, usage).
 
@@ -1355,11 +1395,16 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False):
     body = {
         "model": model,
         "messages": messages,
-        "tools": [tool_schema()],
         "max_tokens": max_tokens,
         "temperature": 0.6,
         "top_p": 1.0,
     }
+    # ⭐ no_tools: the POST_TURN_SUMMARY probe asks for a private log note, not a transmission.
+    # Leaving the transmit schema attached invites the model to "answer" by transmitting, which
+    # would put a second, unrecorded message on the channel — a real experimental corruption, not
+    # a cosmetic one. Every other caller keeps the tool exactly as before.
+    if not no_tools:
+        body["tools"] = [tool_schema()]
     # Omitted entirely when None so a bare arm's request is byte-identical to the pre-wave-5
     # corpus — sending an explicit null would be a different request.
     if REPETITION_PENALTY is not None:
@@ -1631,11 +1676,32 @@ def _asst_has_text(m):
     return bool(m.get("content") or m.get("reasoning_content"))
 
 
-def build_send_history(hist, level=0, completion_tokens=None):
+def _summary_replaces(i, asst_indices, keep_full, summaries):
+    """Should assistant entry `i` be rendered as its stored summary instead of its reasoning?
+
+    ⭐ The three arms differ ONLY here — see POST_TURN_SUMMARY at the top of the file.
+    ⚠️ Ordering is by POSITION AMONG ASSISTANT TURNS, not raw hist index — hist interleaves
+    assistant and tool messages, so "the last 5 turns" is not "the last 5 indices".
+    Returns False whenever no summary exists for that turn, so a partially-summarised arm (resumed
+    from a pre-feature checkpoint, or a turn whose summary call failed) degrades to ordinary
+    trimming rather than silently losing the reasoning."""
+    if not POST_TURN_SUMMARY or not summaries or str(i) not in summaries or not asst_indices:
+        return False
+    if SUMMARY_MODE == "eager":
+        return i != asst_indices[-1]              # everything except the newest turn
+    if SUMMARY_MODE == "lagged":
+        return i not in set(asst_indices[-SUMMARY_LAG:])
+    return i not in keep_full                     # "lazy": only where the trimmer would have cut
+
+
+def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
     """Build the message list to send to the model.
     Level 0: all assistant turns kept verbatim.
     Level 1+: last n_full turns verbatim, older turns trimmed to trim_chars.
-    trim_chars is derived from p25 of observed completion_tokens."""
+    trim_chars is derived from p25 of observed completion_tokens.
+    ⭐ `summaries` ({str(hist_index): text}) enables POST_TURN_SUMMARY — a stored note replaces the
+    turn's reasoning instead of head/tail truncation. Never replaces the STATE BLOCK: state is only
+    ~22% of the budget and the collapse work says keep all of it."""
     n_full_cfg, trim_mult = LEVEL_CONFIGS[level]
 
     asst_indices = [
@@ -1675,6 +1741,19 @@ def build_send_history(hist, level=0, completion_tokens=None):
             content = entry.get("content", "")
             if isinstance(content, str) and "MESSAGE:" in content:
                 entry = {**entry, "content": content.split("MESSAGE:")[-1].strip()}
+        # ⭐ POST_TURN_SUMMARY: a stored note replaces this turn's reasoning. Checked BEFORE the
+        # trim branch because it supersedes it — the whole point is to stop head/tail-chopping a
+        # paragraph when we already have the agent's own account of what it decided.
+        # ⚠️ Replaces the TEXT fields only; tool_calls (the transmission + state block) fall
+        # through to the arg-trimming logic below exactly as before.
+        elif (entry.get("role") == "assistant" and _asst_has_text(entry)
+              and _summary_replaces(i, asst_indices, keep_full, summaries)):
+            _note = summaries[str(i)]
+            entry = dict(entry)
+            for _field in ("content", "reasoning_content"):
+                if entry.get(_field):
+                    entry[_field] = _note
+                    _note = ""          # the note goes in ONE field, not duplicated into both
         elif entry.get("role") == "assistant" and _asst_has_text(entry) and i not in keep_full:
             # ⚠️ trim_chars == 0 means DROP (level 8). _head_tail_trim treats a falsy limit as
             # "no trim" and returns the string UNCHANGED — which made level 8 render LARGER than
@@ -1966,7 +2045,8 @@ def _reset_delay(body):
         return None
 
 
-def _call_agent(hist, label, model="local", level=0, completion_tokens=None, force_tool=False):
+def _call_agent(hist, label, model="local", level=0, completion_tokens=None, force_tool=False,
+                summaries=None):
     """Call the API, retrying transport failures. Returns
     (rc, content, hist_content, tool_calls, lp, lp_colored, failure_kind, usage).
 
@@ -1975,7 +2055,8 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
     event — the agent's turn never happened — so the caller must not write
     anything into either history for it. Contrast a *model* failure (HTTP 200,
     no valid tool call), which IS real behaviour and keeps the channel_error path."""
-    to_send = build_send_history(hist, level=level, completion_tokens=completion_tokens)
+    to_send = build_send_history(hist, level=level, completion_tokens=completion_tokens,
+                                 summaries=summaries)
     log(f"[DEBUG] Sending to {label} ({len(to_send)} messages) level={level}")
     for i, m in enumerate(to_send):
         # ⚠️ Under SPLIT_REASONING the text is in `reasoning_content` and `content` is "" on every
@@ -2037,6 +2118,44 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
                 f"({TRANSPORT_DEADLINE/3600:.1f}h) — giving up WITHOUT touching history.")
             return rc, content, hist_content, tool_calls, lp, lp_colored, "transport", usage
         time.sleep(wait)
+
+def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=None):
+    """Ask the agent for a short in-universe note about the turn it just finished.
+
+    ⭐ Stores into `summaries` keyed by the LAST ASSISTANT INDEX in hist. Never mutates `hist` —
+    the probe and its answer are discarded, so the next turn's prompt is unchanged and still hits
+    the server's cache.
+    ⭐ Builds the probe from build_send_history(...) — the SAME trimmed view the turn itself used —
+    so it prefix-extends what was just cached. Using raw `hist` here would silently force a full
+    re-prefill every turn, which on a slow local model is the difference between viable and not.
+    ⚠️ Fails SOFT: any error leaves no summary for that turn, and _summary_replaces falls back to
+    ordinary trimming. A summariser outage must not kill a long run.
+    """
+    idx = max((i for i, m in enumerate(hist) if m.get("role") == "assistant"), default=-1)
+    if idx < 0:
+        return
+    probe = build_send_history(hist, level=level, completion_tokens=completion_tokens,
+                               summaries=summaries)
+    probe = probe + [{"role": "user", "content": SUMMARY_PROMPT}]
+    try:
+        # ⚠️ ask_with_tool(messages, model, max_tokens, force_tool, no_tools) — `label` is NOT a
+        # parameter; it takes the model positionally second. Returns 7 values (its docstring
+        # says 6 and is stale).
+        rc, content, _hc, _tc, _lp, _lpc, _usage = ask_with_tool(
+            probe, model=model, max_tokens=SUMMARY_MAX_TOKENS, no_tools=True)
+        note = (content or rc or "").strip()
+    except Exception as e:
+        log(f"[SUMMARY {label}] failed for hist[{idx}]: {type(e).__name__}: {e}")
+        return
+    if not note:
+        log(f"[SUMMARY {label}] empty note for hist[{idx}] — falling back to trimming")
+        return
+    summaries[str(idx)] = note
+    log(f"[SUMMARY {label}] hist[{idx}] ({len(note)} ch): {note[:140]!r}")
+    # ⭐ Also into READLOG, in full — otherwise the notes are only recoverable by digging through
+    # the state file, and they are the thing being evaluated in these arms (Anya's call).
+    read_log(f"\nLOG ({label}): {note}\n")
+
 
 def _assistant_msg(hist_content, rc, content, tool_calls):
     """Build the assistant history entry for one turn — the ONLY place that decides whether
@@ -2138,7 +2257,7 @@ def _last_incoming(hist):
     return "[nothing]"
 
 def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", level=0,
-                   completion_tokens=None, turn=None, state=None):
+                   completion_tokens=None, turn=None, state=None, summaries=None):
     """Run one agent turn. Updates hist in place. Returns (reply, usage)."""
     incoming = _last_incoming(hist)
     stamp = datetime.datetime.now().strftime('%H:%M:%S')
@@ -2151,7 +2270,8 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     if STREAM_DEBUG:
         read_log(f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n{'='*72}\n")
     rc, content, hist_content, tool_calls, lp, lp_colored, failed, usage = _call_agent(
-        hist, label, model=model, level=level, completion_tokens=completion_tokens)
+        hist, label, model=model, level=level, completion_tokens=completion_tokens,
+        summaries=summaries)
 
     # ⭐ RUNG 1 — silent resample. Nothing has been appended to `hist` yet at this point, which is
     # exactly why the discard is clean: the failed generation leaves no trace for the agent to
@@ -2398,6 +2518,15 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
         f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n{'='*72}\n")
     read_log(f"{_header}{_body}\nOUT: {outcome}\n{state_txt}")
 
+    # ⭐ POST_TURN_SUMMARY fires HERE — the last thing in the turn, after every append site and
+    # after any retry has resolved (Anya's call: "wait till the retries fire and then summarize the
+    # entire turn"). So a rejected-then-recovered turn gets ONE note covering the whole episode,
+    # including the rejection — which is the part most worth surviving a trim, given Maple never
+    # once worked out it was being rejected.
+    if POST_TURN_SUMMARY and summaries is not None:
+        _summarize_turn(hist, label, model, summaries, level=level,
+                        completion_tokens=completion_tokens)
+
     return reply, usage, ("done" if done_flag[0] else None)
 
 # ── Checkpointing ──────────────────────────────────────────────────────────
@@ -2434,6 +2563,11 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # would silently make the environment less informative mid-run — and the
                  # rejection channel is a discovery mechanism, so that changes the experiment.
                  "verbose_reject",
+                 # ⭐ Replaces the agent's own past reasoning with its own notes. Resuming a
+                 # summarised arm without the flag would hand the model back raw reasoning it
+                 # never had — a different experiment continuing under the same label.
+                 "post_turn_summary",
+                 "summary_mode",
                  # all three change the SCHEMA or delivery semantics
                  "listen_mode", "listen_prime", "delay_control", "predict_feedback",
                  # ⚠️ predict_mode adds a REQUIRED `expect` field to the tool schema, so resuming
@@ -2481,6 +2615,10 @@ def current_config(scenario_key):
         "split_reasoning": SPLIT_REASONING,
         # ⭐ Changes the CONTENT of the rejection the model reads — contaminating, asserted below.
         "verbose_reject": VERBOSE_REJECT,
+        # ⭐ POST_TURN_SUMMARY arm identity. All three modes change what the model re-reads.
+        "post_turn_summary": POST_TURN_SUMMARY,
+        "summary_mode": SUMMARY_MODE,
+        "summary_lag": SUMMARY_LAG,
         # ⚠️ Provenance only. Recorded from 2026-08-11 because the corpus had NO way to say which
         # arms were streamed — `stream` was absent from all 35 recorded config keys across 158
         # state files, so a streaming bug could never be scoped to the arms it affected.
@@ -2734,10 +2872,13 @@ def main():
         "A": {
             "hist": hist_a, "lexicon": lexicon_a,
             "level": 0, "completion_tokens": [], "state": {k: "" for k in STATE_FIELDS},
+            # ⭐ POST_TURN_SUMMARY store: {str(hist_index): note}. str keys so it round-trips JSON.
+            "summaries": {},
         },
         "B": {
             "hist": hist_b, "lexicon": lexicon_b,
             "level": 0, "completion_tokens": [], "state": {k: "" for k in STATE_FIELDS},
+            "summaries": {},
         },
     }
     order = ["A", "B"]
@@ -2777,7 +2918,7 @@ def main():
         reply, usage, failure_kind = run_agent_turn(
             agent["hist"], agent["lexicon"], current, SYMS[current], model=MODELS[current],
             level=agent["level"], completion_tokens=agent["completion_tokens"], turn=turn,
-            state=agent["state"]
+            state=agent["state"], summaries=agent.setdefault("summaries", {})
         )
 
         pending_feedback = {}
