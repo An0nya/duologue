@@ -457,6 +457,12 @@ SUMMARY_MAX_TOKENS = 800
 # room. Without it the two caps fight: max_tokens bounds reasoning+content together, so a reasoning
 # model thinks for the whole budget and emits nothing.
 SUMMARY_REASONING_MAX = 300
+# ⭐ One resample on a junk note. Costs an extra call ONLY on failure.
+SUMMARY_RETRIES = 1
+# ⚠️ IN-FICTION and opening-token-constraining. Must NOT mention tools or instructions: a
+# meta-reference gets echoed into the note and then read back as the agent's own reasoning.
+SUMMARY_RETRY_NUDGE = (
+    " Begin your entry with \"Station log:\" and write it as ordinary prose.")
 # ⭐ Summaries are written for FAILED turns too (rejections, channel errors). Maple never once
 # worked out it was being rejected; a note saying "my transmission was refused" is exactly the
 # thing worth surviving a trim.
@@ -2212,53 +2218,60 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
     ⭐ Builds the probe from build_send_history(...) — the SAME trimmed view the turn itself used —
     so it prefix-extends what was just cached. Using raw `hist` here would silently force a full
     re-prefill every turn, which on a slow local model is the difference between viable and not.
-    ⚠️ Fails SOFT: any error leaves no summary for that turn, and _summary_replaces falls back to
-    ordinary trimming. A summariser outage must not kill a long run.
+    ⭐⭐ RESAMPLES ONCE on a junk note. Measured on pts3: acceptance was only 43-54% on two arms,
+    almost entirely `<tool_call>` tokens — the model's context is full of turns ending in a tool
+    call, so a prose instruction alone does not outweigh the pattern. A rejected note is not just
+    lost quality, it DILUTES THE TREATMENT: at 43% acceptance `eager` substitutes on fewer than
+    half its turns and silently falls back to raw reasoning on the rest, which is how you get a
+    null result that means nothing. The retry costs one extra call ONLY on failure.
+    ⚠️ Fails SOFT throughout: no usable note leaves the turn unsummarised and _summary_replaces
+    falls back to ordinary trimming. A summariser outage must not kill a long run.
     """
     idx = max((i for i, m in enumerate(hist) if m.get("role") == "assistant"), default=-1)
     if idx < 0:
         return
-    probe = build_send_history(hist, level=level, completion_tokens=completion_tokens,
-                               summaries=summaries)
-    probe = probe + [{"role": "user", "content": SUMMARY_PROMPT}]
+    base = build_send_history(hist, level=level, completion_tokens=completion_tokens,
+                              summaries=summaries)
     # ⭐ Fence the probe in READLOG so its reasoning is visible but unmistakably not part of the
-    # turn. The closing line carries the VERDICT rather than repeating the note text, which is
-    # already in the streamed body.
+    # turn. The closing line carries the VERDICT rather than repeating the note text.
     read_log(f"\n╭─ station log probe · agent {label} " + "─"*38 + "\n")
-    try:
-        # ⚠️ ask_with_tool(messages, model, max_tokens, force_tool, no_tools) — `label` is NOT a
-        # parameter; it takes the model positionally second. Returns 7 values (its docstring
-        # says 6 and is stale).
-        _SUPPRESS_READLOG_STREAM = True
-        rc, content, _hc, _tc, _lp, _lpc, _usage = ask_with_tool(
-            probe, model=model, max_tokens=SUMMARY_MAX_TOKENS, no_tools=True,
-            reasoning_cap=SUMMARY_REASONING_MAX)
-        note = (content or rc or "").strip()
-    except Exception as e:
-        log(f"[SUMMARY {label}] failed for hist[{idx}]: {type(e).__name__}: {e}")
-        read_log(f"╰─ probe FAILED ({type(e).__name__}) — falling back to trimming\n")
-        return
-    if not note:
-        # ⚠️ LOUD, because the most likely cause is SUMMARY_MAX_TOKENS being eaten entirely by
-        # reasoning — which makes the whole feature inert while every other signal looks healthy.
-        log(f"[SUMMARY {label}] ⚠️ EMPTY NOTE for hist[{idx}] — falling back to trimming. "
-            f"If this repeats, SUMMARY_MAX_TOKENS ({SUMMARY_MAX_TOKENS}) is probably being "
-            f"consumed by reasoning before any content is emitted.")
-        read_log(f"╰─ EMPTY note — falling back to trimming (reasoning ate the "
-                 f"{SUMMARY_MAX_TOKENS}-token budget?)\n")
-        return
-    bad = _junk_note(note)
-    if bad:
-        # ⚠️ A junk note is WORSE than no note: under `eager` it REPLACES the turn's real reasoning
-        # in history. Refusing to store it falls back to ordinary trimming, which is merely lossy.
-        log(f"[SUMMARY {label}] ⚠️ REJECTED note for hist[{idx}] ({bad}): {note[:100]!r}")
-        read_log(f"╰─ REJECTED ({bad}) — falling back to trimming\n")
-        return
-    summaries[str(idx)] = note
-    log(f"[SUMMARY {label}] hist[{idx}] ({len(note)} ch): {note[:140]!r}")
-    # ⭐ Also into READLOG, in full — otherwise the notes are only recoverable by digging through
-    # the state file, and they are the thing being evaluated in these arms (Anya's call).
-    read_log(f"╰─ stored as the note for this turn ({len(note)} ch)\n")
+    reasons = []
+    for attempt in range(1, SUMMARY_RETRIES + 2):
+        # ⚠️ The nudge stays IN-FICTION and constrains the OPENING TOKENS, which is what actually
+        # blocks "<tool_call>". It must not reference tools or instructions — a meta-reference
+        # would be echoed into the note and then read back as the agent's own reasoning.
+        ask = SUMMARY_PROMPT if attempt == 1 else SUMMARY_PROMPT + SUMMARY_RETRY_NUDGE
+        try:
+            rc, content, _hc, _tc, _lp, _lpc, _usage = ask_with_tool(
+                base + [{"role": "user", "content": ask}], model=model,
+                max_tokens=SUMMARY_MAX_TOKENS, no_tools=True,
+                reasoning_cap=SUMMARY_REASONING_MAX)
+            note = (content or rc or "").strip()
+        except Exception as e:
+            log(f"[SUMMARY {label}] failed for hist[{idx}]: {type(e).__name__}: {e}")
+            read_log(f"╰─ probe FAILED ({type(e).__name__}) — falling back to trimming\n")
+            return
+        reason = "empty" if not note else _junk_note(note)
+        if not reason:
+            summaries[str(idx)] = note
+            extra = f" after {attempt} attempts" if attempt > 1 else ""
+            log(f"[SUMMARY {label}] hist[{idx}] ({len(note)} ch){extra}: {note[:140]!r}")
+            read_log(f"╰─ stored as the note for this turn ({len(note)} ch){extra}\n")
+            return
+        reasons.append(reason)
+        if attempt <= SUMMARY_RETRIES:
+            log(f"[SUMMARY {label}] attempt {attempt} rejected ({reason}) — resampling")
+    # ⚠️ EMPTY is called out loudly: the likeliest cause is SUMMARY_MAX_TOKENS being consumed by
+    # reasoning, which makes the feature inert while every other signal looks healthy.
+    if reasons[-1] == "empty":
+        log(f"[SUMMARY {label}] ⚠️ EMPTY NOTE for hist[{idx}] after {len(reasons)} attempts — "
+            f"falling back to trimming. If this repeats, SUMMARY_MAX_TOKENS "
+            f"({SUMMARY_MAX_TOKENS}) is probably consumed by reasoning before any content.")
+    else:
+        log(f"[SUMMARY {label}] ⚠️ REJECTED note for hist[{idx}] after {len(reasons)} attempts "
+            f"({', '.join(reasons)}): {note[:100]!r}")
+    read_log(f"╰─ REJECTED after {len(reasons)} attempts ({', '.join(reasons)}) — "
+             f"falling back to trimming\n")
 
 
 def _assistant_msg(hist_content, rc, content, tool_calls):
