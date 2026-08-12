@@ -1978,7 +1978,15 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
     to_send = build_send_history(hist, level=level, completion_tokens=completion_tokens)
     log(f"[DEBUG] Sending to {label} ({len(to_send)} messages) level={level}")
     for i, m in enumerate(to_send):
-        log(f"  [{i}] role={m.get('role')}, content={repr(str(m.get('content', '')))[:200]}")
+        # ⚠️ Under SPLIT_REASONING the text is in `reasoning_content` and `content` is "" on every
+        # assistant turn. Printing `content` alone made a healthy split run look like total amnesia
+        # — every past turn rendering as content='' — and cost real time on 2026-08-12 chasing a
+        # data-loss that wasn't there (the prompt did carry all 101 <think> blocks). Cosmetic, but
+        # the whole point of this dump is to show what the model is about to read.
+        _rc = m.get("reasoning_content") or ""
+        _rc_s = f" reasoning_content[{len(_rc)}ch]={repr(_rc)[:120]}" if _rc else ""
+        log(f"  [{i}] role={m.get('role')}, "
+            f"content={repr(str(m.get('content', '')))[:200]}{_rc_s}")
     rc, content, hist_content, tool_calls, lp, lp_colored, usage = "", "", "", [], "", "", {}
     deadline = time.time() + TRANSPORT_DEADLINE
     attempt = 0
