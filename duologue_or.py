@@ -1573,7 +1573,10 @@ def _turn_summary(label, agent, usage, n_ctx):
         hist_desc = "all full"
     else:
         trim_chars = max(100, int(_p25(toks) * CHARS_PER_TOKEN * trim_mult))
-        n_trimmed = max(0, len([m for m in agent["hist"] if m.get("role") == "assistant" and m.get("content")]) - n_full_cfg)
+        # ⭐ Same predicate as build_send_history — this line reported "0 trimmed" for every
+        # split-reasoning turn while trimming was in fact happening. See _asst_has_text.
+        n_trimmed = max(0, len([m for m in agent["hist"]
+                                if m.get("role") == "assistant" and _asst_has_text(m)]) - n_full_cfg)
         hist_desc = f"{n_full_cfg} full + {n_trimmed} trimmed→{trim_chars}ch"
 
     avg_comp = int(sum(toks) / len(toks)) if toks else 0
@@ -1603,6 +1606,31 @@ def _head_tail_trim(content, max_chars, head_ratio=HEAD_RATIO):
     tail = content[-tail_chars:].split('\n', 1)[-1]
     return head + '\n\n[...]\n\n' + tail
 
+def _asst_has_text(m):
+    """True if an assistant entry carries trimmable text in EITHER field.
+
+    ⭐⭐ BUGFIX 2026-08-12. Every trimming decision used to key on `content` alone. Under
+    SPLIT_REASONING the text lives in `reasoning_content` and `content` is "" for every turn,
+    so `asst_indices` came back EMPTY, with two consequences — the second one is the damaging one:
+      1. `keep_full` was empty, so the reasoning-trim branch never fired at ANY level. Measured on
+         maple-split-nosym: levels 1 and 8 rendered the IDENTICAL 24,714-token prompt. Agent B
+         climbed to the emergency floor and got zero relief, ending 2,192 tokens over n_ctx.
+      2. `i not in keep_full` was true for EVERY turn, so the tool_call arg stripper — which is
+         supposed to spare the last n_full turns — stripped `lexicon`/`confirmed`/`open`/`sent`
+         from the ENTIRE history including the newest turn. The model lost every example of
+         itself filling the state block, in one turn, and stopped filling it.
+    ⭐ The correlation that identified it: both agents' state fill went 3→0 as a step function
+    within ±1 turn of their OWN first trim, at different turns (A t72/73, B t56/55) — so it
+    tracks the trim, not elapsed turns. The strip is also visible in the backend's own token
+    count as a one-off -4,831 drop at B's transition.
+    ⚠️ Arms recorded BEFORE this fix ran with the broken behaviour; their state-block collapse is
+    at least partly a harness artifact, not model behaviour. Fixed by default (Anya's call) rather
+    than flagged, because it is a bug and not an experimental variable — but that means pre-fix and
+    post-fix arms are NOT directly comparable on state-block fill.
+    """
+    return bool(m.get("content") or m.get("reasoning_content"))
+
+
 def build_send_history(hist, level=0, completion_tokens=None):
     """Build the message list to send to the model.
     Level 0: all assistant turns kept verbatim.
@@ -1612,7 +1640,7 @@ def build_send_history(hist, level=0, completion_tokens=None):
 
     asst_indices = [
         i for i, m in enumerate(hist)
-        if m.get("role") == "assistant" and m.get("content")
+        if m.get("role") == "assistant" and _asst_has_text(m)
     ]
 
     if n_full_cfg is None:
@@ -1647,12 +1675,18 @@ def build_send_history(hist, level=0, completion_tokens=None):
             content = entry.get("content", "")
             if isinstance(content, str) and "MESSAGE:" in content:
                 entry = {**entry, "content": content.split("MESSAGE:")[-1].strip()}
-        elif entry.get("role") == "assistant" and entry.get("content") and i not in keep_full:
+        elif entry.get("role") == "assistant" and _asst_has_text(entry) and i not in keep_full:
             # ⚠️ trim_chars == 0 means DROP (level 8). _head_tail_trim treats a falsy limit as
             # "no trim" and returns the string UNCHANGED — which made level 8 render LARGER than
             # level 0. Handle the drop explicitly instead of relying on the helper.
-            entry = {**entry, "content": ("" if trim_chars == 0
-                                          else _head_tail_trim(entry["content"], trim_chars))}
+            # ⭐ Trim BOTH text fields: under SPLIT_REASONING the reasoning is in
+            # `reasoning_content` and `content` is "", so trimming `content` alone was a no-op.
+            # Whichever field is empty stays empty — the loop is driven by what's actually there.
+            entry = dict(entry)
+            for _field in ("content", "reasoning_content"):
+                if entry.get(_field):
+                    entry[_field] = ("" if trim_chars == 0
+                                     else _head_tail_trim(entry[_field], trim_chars))
         # ⭐⭐ TOOL_CALL ARGUMENT TRIMMING (2026-08-08). MEASURED on w13: levels 1-5 trimmed ONLY
         # assistant content, so tool messages (35 KB) and tool_call args (68 KB) were BYTE-IDENTICAL
         # at level 0 and level 5 — 28% of the level-5 context, never touched.
