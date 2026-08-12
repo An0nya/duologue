@@ -446,7 +446,13 @@ VERBOSE_REJECT = False
 POST_TURN_SUMMARY  = False
 SUMMARY_MODE       = "lazy"      # lazy | eager | lagged
 SUMMARY_LAG        = 5           # `lagged` only: turns kept raw before summaries take over
-SUMMARY_MAX_TOKENS = 200
+# ⚠️ SHARED WITH REASONING. max_tokens caps reasoning + content together, so a reasoning model
+# spends this budget thinking and then has nothing left to write the note with — the call returns
+# empty, _summarize_turn logs "empty note" and falls back to trimming. That fails SAFE but leaves
+# the feature quietly INERT on exactly the models it matters most for. Measured on Maple: 151
+# completion tokens for a 283-char note, i.e. 200 only just fit, and Maple barely reasons here.
+# 800 gives a reasoning model room to think AND still write two sentences.
+SUMMARY_MAX_TOKENS = 800
 # ⭐ Summaries are written for FAILED turns too (rejections, channel errors). Maple never once
 # worked out it was being rejected; a note saying "my transmission was refused" is exactly the
 # thing worth surviving a trim.
@@ -2148,7 +2154,11 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
         log(f"[SUMMARY {label}] failed for hist[{idx}]: {type(e).__name__}: {e}")
         return
     if not note:
-        log(f"[SUMMARY {label}] empty note for hist[{idx}] — falling back to trimming")
+        # ⚠️ LOUD, because the most likely cause is SUMMARY_MAX_TOKENS being eaten entirely by
+        # reasoning — which makes the whole feature inert while every other signal looks healthy.
+        log(f"[SUMMARY {label}] ⚠️ EMPTY NOTE for hist[{idx}] — falling back to trimming. "
+            f"If this repeats, SUMMARY_MAX_TOKENS ({SUMMARY_MAX_TOKENS}) is probably being "
+            f"consumed by reasoning before any content is emitted.")
         return
     summaries[str(idx)] = note
     log(f"[SUMMARY {label}] hist[{idx}] ({len(note)} ch): {note[:140]!r}")
