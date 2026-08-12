@@ -456,10 +456,18 @@ SUMMARY_MAX_TOKENS = 800
 # ⭐ Summaries are written for FAILED turns too (rejections, channel errors). Maple never once
 # worked out it was being rejected; a note saying "my transmission was refused" is exactly the
 # thing worth surviving a trim.
+# ⚠️ Wording is load-bearing and was revised after measuring a 42% junk rate on the first arms:
+#   · "The channel is closed" / "no transmission is possible" — suppresses the reflex to emit a
+#     tool call, which was 21 of 26 junk notes. In-universe, because for cache reuse this sits at
+#     the END of the chain where an out-of-fiction instruction reads as part of the scenario.
+#   · "Write only the entry itself" — stops the model echoing these instructions back as its note.
+#   · Framed as the operator's own record, never as an instruction from outside, to avoid the
+#     "this is a meta-instruction from the simulation" break.
 SUMMARY_PROMPT = (
-    "STATION LOG — end of cycle. Record a brief operator note for your own records: what you "
-    "concluded this cycle, and what you intend to try next. Two sentences at most. "
-    "This note is NOT transmitted and costs you nothing on the channel.")
+    "END OF CYCLE — the channel is closed until the next window opens, and no transmission is "
+    "possible right now. Write your own station log entry for this cycle: what you concluded, and "
+    "what you intend to try when the channel reopens. Two sentences at most, in plain language "
+    "rather than channel symbols. Write only the entry itself.")
 
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
@@ -2125,6 +2133,38 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
             return rc, content, hist_content, tool_calls, lp, lp_colored, "transport", usage
         time.sleep(wait)
 
+def _junk_note(note):
+    """Return a reason string if this summary is unusable, else None.
+
+    ⭐⭐ MEASURED on the first four maple arms (2026-08-12): **42% of notes were junk** — 21/62 were
+    a bare `<tool_call>` token, 4 echoed the prompt back verbatim, 1 broke frame. Every prior turn
+    in context ends in a tool call, so when asked for prose the model reflexively starts one;
+    `no_tools` stops the API PARSING it but the raw template token still lands in the text.
+    ⚠️ A junk note is WORSE THAN NO NOTE — under `eager` it replaces the turn's real reasoning.
+    Rejecting falls back to ordinary trimming, which is merely lossy rather than actively wrong.
+    """
+    s = (note or "").strip()
+    if not s:
+        return "empty"
+    low = s.lower()
+    if "<tool_call>" in low or "</tool_call>" in low or s.startswith("<"):
+        return "tool_call token"
+    # ⚠️ Must cover BOTH prompt revisions: the current wording AND the pre-2026-08-12 one, so this
+    # still classifies correctly when re-scoring notes recorded by earlier arms.
+    if any(p in low for p in (
+            "write your own station log entry",          # current
+            "the channel is closed until the next window",
+            "write only the entry itself",
+            "record a brief operator note",              # original
+            "this note is not transmitted")):
+        return "echoed the prompt"
+    if re.search(r"meta-instruction|the simulation|the system is asking me", low):
+        return "broke frame"
+    if len(s) < 40:
+        return f"too short ({len(s)} ch)"
+    return None
+
+
 def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=None):
     """Ask the agent for a short in-universe note about the turn it just finished.
 
@@ -2159,6 +2199,12 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
         log(f"[SUMMARY {label}] ⚠️ EMPTY NOTE for hist[{idx}] — falling back to trimming. "
             f"If this repeats, SUMMARY_MAX_TOKENS ({SUMMARY_MAX_TOKENS}) is probably being "
             f"consumed by reasoning before any content is emitted.")
+        return
+    bad = _junk_note(note)
+    if bad:
+        # ⚠️ A junk note is WORSE than no note: under `eager` it REPLACES the turn's real reasoning
+        # in history. Refusing to store it falls back to ordinary trimming, which is merely lossy.
+        log(f"[SUMMARY {label}] ⚠️ REJECTED note for hist[{idx}] ({bad}): {note[:100]!r}")
         return
     summaries[str(idx)] = note
     log(f"[SUMMARY {label}] hist[{idx}] ({len(note)} ch): {note[:140]!r}")
