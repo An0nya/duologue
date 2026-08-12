@@ -478,11 +478,22 @@ SUMMARY_RETRY_NUDGE = (
 #   · "Write only the entry itself" — stops the model echoing these instructions back as its note.
 #   · Framed as the operator's own record, never as an instruction from outside, to avoid the
 #     "this is a meta-instruction from the simulation" break.
+#   ⭐ REV 3 (2026-08-12, after glimmer-pts-eager): added "what you have already ruled out" and
+#     raised the length target from "two sentences at most" to "aim for around four".
+#     ⚠️ The defect being fixed is NOT length, it is that the schema was MEMORYLESS: rev 2 asked
+#     only about the cycle just completed, so a history of N notes was N one-turn snapshots with
+#     no record of what had been tried. Under `eager` — where notes are the agent's ONLY memory of
+#     its own past — glimmer agent A revisited one hypothesis for 20+ turns and emitted 4 BYTE-
+#     IDENTICAL notes; median adjacent-note similarity 0.40 vs 0.02–0.28 for all 35 other
+#     agent-arms in the corpus. The "ruled out" clause is the load-bearing half of this revision;
+#     the extra sentence is only there to make room for it.
+#   ⚠️ "aim for around four sentences" is deliberately a target, not a cap (Anya's call) — a hard
+#     ceiling is what produced the uniform 232-char notes that had no room to carry state.
 SUMMARY_PROMPT = (
-    "STATION LOG. Record your own entry for the cycle just completed: what you concluded, and "
-    "what you intend to try next. Two sentences at most, in plain language rather than channel "
-    "symbols. This is a written record, not a transmission — nothing you write here is sent. "
-    "Write only the entry itself.")
+    "STATION LOG. Record your own entry for the cycle just completed: what you concluded, what "
+    "you have already ruled out, and what you intend to try next. Aim for around four sentences, "
+    "in plain language rather than channel symbols. This is a written record, not a transmission "
+    "— nothing you write here is sent. Write only the entry itself.")
 
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
@@ -2186,12 +2197,14 @@ def _junk_note(note):
     low = s.lower()
     if "<tool_call>" in low or "</tool_call>" in low or s.startswith("<"):
         return "tool_call token"
-    # ⚠️ Must cover BOTH prompt revisions: the current wording AND the pre-2026-08-12 one, so this
-    # still classifies correctly when re-scoring notes recorded by earlier arms.
+    # ⚠️ Must cover ALL prompt revisions, not just the live one, so this still classifies correctly
+    # when re-scoring notes recorded by earlier arms.
     if any(p in low for p in (
             "write your own station log entry",          # current
             "the channel is closed until the next window",
             "write only the entry itself",
+            "aim for around four sentences",             # rev 3
+            "what you have already ruled out",           # rev 3
             "record a brief operator note",              # original
             "this note is not transmitted")):
         return "echoed the prompt"
