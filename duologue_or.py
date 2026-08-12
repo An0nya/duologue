@@ -564,12 +564,21 @@ def read_log(text):
         except Exception:
             pass
 
+# ⚠️ Kept as an escape hatch, but the probe now FENCES rather than hides: STREAM_DEBUG cannot tell
+# the probe from a real turn, so its deliberation was landing in READLOG as though it were part of
+# the conversation. Anya wants to SEE that reasoning, just clearly delimited — so the probe brackets
+# it with ╭─/╰─ markers instead of suppressing it.
+_SUPPRESS_READLOG_STREAM = False
+
+
 def read_log_stream(text):
     """Live-append a raw text fragment to READLOG, no added newline — same idea as
     log_stream() but for the curated log. Reasoning and content only: tool calls are NEVER
     routed here, since read_log's own turn-summary format parses/renders them separately
     (the "OUT: -> message" line) and streaming the raw args would duplicate/conflict with
     that. Set to None to disable, same as read_log()."""
+    if _SUPPRESS_READLOG_STREAM:
+        return
     for path in (READLOG, READLOG_ICLOUD):
         if not path:
             continue
@@ -2200,16 +2209,22 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
     probe = build_send_history(hist, level=level, completion_tokens=completion_tokens,
                                summaries=summaries)
     probe = probe + [{"role": "user", "content": SUMMARY_PROMPT}]
+    # ⭐ Fence the probe in READLOG so its reasoning is visible but unmistakably not part of the
+    # turn. The closing line carries the VERDICT rather than repeating the note text, which is
+    # already in the streamed body.
+    read_log(f"\n╭─ station log probe · agent {label} " + "─"*38 + "\n")
     try:
         # ⚠️ ask_with_tool(messages, model, max_tokens, force_tool, no_tools) — `label` is NOT a
         # parameter; it takes the model positionally second. Returns 7 values (its docstring
         # says 6 and is stale).
+        _SUPPRESS_READLOG_STREAM = True
         rc, content, _hc, _tc, _lp, _lpc, _usage = ask_with_tool(
             probe, model=model, max_tokens=SUMMARY_MAX_TOKENS, no_tools=True,
             reasoning_cap=SUMMARY_REASONING_MAX)
         note = (content or rc or "").strip()
     except Exception as e:
         log(f"[SUMMARY {label}] failed for hist[{idx}]: {type(e).__name__}: {e}")
+        read_log(f"╰─ probe FAILED ({type(e).__name__}) — falling back to trimming\n")
         return
     if not note:
         # ⚠️ LOUD, because the most likely cause is SUMMARY_MAX_TOKENS being eaten entirely by
@@ -2217,18 +2232,21 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
         log(f"[SUMMARY {label}] ⚠️ EMPTY NOTE for hist[{idx}] — falling back to trimming. "
             f"If this repeats, SUMMARY_MAX_TOKENS ({SUMMARY_MAX_TOKENS}) is probably being "
             f"consumed by reasoning before any content is emitted.")
+        read_log(f"╰─ EMPTY note — falling back to trimming (reasoning ate the "
+                 f"{SUMMARY_MAX_TOKENS}-token budget?)\n")
         return
     bad = _junk_note(note)
     if bad:
         # ⚠️ A junk note is WORSE than no note: under `eager` it REPLACES the turn's real reasoning
         # in history. Refusing to store it falls back to ordinary trimming, which is merely lossy.
         log(f"[SUMMARY {label}] ⚠️ REJECTED note for hist[{idx}] ({bad}): {note[:100]!r}")
+        read_log(f"╰─ REJECTED ({bad}) — falling back to trimming\n")
         return
     summaries[str(idx)] = note
     log(f"[SUMMARY {label}] hist[{idx}] ({len(note)} ch): {note[:140]!r}")
     # ⭐ Also into READLOG, in full — otherwise the notes are only recoverable by digging through
     # the state file, and they are the thing being evaluated in these arms (Anya's call).
-    read_log(f"\nLOG ({label}): {note}\n")
+    read_log(f"╰─ stored as the note for this turn ({len(note)} ch)\n")
 
 
 def _assistant_msg(hist_content, rc, content, tool_calls):
