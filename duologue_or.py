@@ -453,6 +453,10 @@ SUMMARY_LAG        = 5           # `lagged` only: turns kept raw before summarie
 # completion tokens for a 283-char note, i.e. 200 only just fit, and Maple barely reasons here.
 # 800 gives a reasoning model room to think AND still write two sentences.
 SUMMARY_MAX_TOKENS = 800
+# ⭐ Thinking fence for the summary probe ONLY, well under SUMMARY_MAX_TOKENS so content always has
+# room. Without it the two caps fight: max_tokens bounds reasoning+content together, so a reasoning
+# model thinks for the whole budget and emits nothing.
+SUMMARY_REASONING_MAX = 300
 # ⭐ Summaries are written for FAILED turns too (rejections, channel errors). Maple never once
 # worked out it was being rejected; a note saying "my transmission was refused" is exactly the
 # thing worth surviving a trim.
@@ -1382,7 +1386,8 @@ def _stream_and_accumulate(req, timeout):
         }],
     }
 
-def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_tools=False):
+def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_tools=False,
+                  reasoning_cap=None):
     """POST to OpenRouter with transmit tool.
     Returns (rc, hist_content, tool_calls, lp_summary, lp_colored, usage).
 
@@ -1436,7 +1441,12 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
     #    ALSO false-trigger its own end-of-thinking detector on every ">" generated.
     #    VERIFIED for Ternary-Bonsai-27B: "<think>"=248068, "</think>"=248069, both single.
     #    ⭐ CHECK THIS PER MODEL — it is a silent failure, not an error.
-    if THINKING_BUDGET is not None and BACKEND == "mlx":
+    if reasoning_cap is not None and BACKEND == "mlx":
+        # ⭐ Same purpose as the openrouter `reasoning` fence below — oMLX's ThinkingBudgetCriteria
+        # FORCES "</think>" at the cap rather than truncating, so the model exits thinking and
+        # still gets to write the note.
+        body["thinking_budget"] = reasoning_cap
+    elif THINKING_BUDGET is not None and BACKEND == "mlx":
         body["thinking_budget"] = THINKING_BUDGET
     # ⭐ DRY (Don't Repeat Yourself) anti-repetition — backward n-gram match, penalises tokens
     # that would EXTEND an already-seen verbatim repeat rather than penalising token identity
@@ -1459,8 +1469,15 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
     if BACKEND == "openrouter":
         # OpenRouter-only fields. Sending these to mlx_lm.server is harmless (unknown keys
         # are ignored) but keeping them out makes the local request honest about what it is.
-        body["reasoning"] = ({"effort": REASONING_EFFORT} if REASONING_EFFORT
-                             else {"max_tokens": REASONING_MAX})
+        # ⭐ reasoning_cap: the POST_TURN_SUMMARY probe fences thinking FAR lower than a real turn.
+        # max_tokens caps reasoning + content TOGETHER, so without this a reasoning model spends
+        # the whole summary budget thinking and emits an empty note — measured on nemotron-ultra,
+        # 2 of the first 6 notes came back empty at SUMMARY_MAX_TOKENS=800.
+        if reasoning_cap is not None:
+            body["reasoning"] = {"max_tokens": reasoning_cap}
+        else:
+            body["reasoning"] = ({"effort": REASONING_EFFORT} if REASONING_EFFORT
+                                 else {"max_tokens": REASONING_MAX})
         body["include_reasoning"] = True
         prov = {"sort": PROVIDER_SORT}
         if PROVIDER_ORDER:
@@ -2188,7 +2205,8 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
         # parameter; it takes the model positionally second. Returns 7 values (its docstring
         # says 6 and is stale).
         rc, content, _hc, _tc, _lp, _lpc, _usage = ask_with_tool(
-            probe, model=model, max_tokens=SUMMARY_MAX_TOKENS, no_tools=True)
+            probe, model=model, max_tokens=SUMMARY_MAX_TOKENS, no_tools=True,
+            reasoning_cap=SUMMARY_REASONING_MAX)
         note = (content or rc or "").strip()
     except Exception as e:
         log(f"[SUMMARY {label}] failed for hist[{idx}]: {type(e).__name__}: {e}")
