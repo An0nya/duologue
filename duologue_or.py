@@ -3085,6 +3085,13 @@ def current_config(scenario_key):
         # and an arm whose instrument is unrecorded is unusable for cross-arm comparison later.
         "state_v2": STATE_V2,
         "state_log_mode": STATE_LOG_MODE,
+        # ⚠️ ADDED 2026-08-13 — these two shipped WITHOUT being recorded, so an arm with no stated
+        # budget looked identical in `config` to one with a 400-char budget. `state_fields`
+        # accidentally covers open-mode (it renders as ['notes']); the cap had nothing.
+        # Every knob that changes what the model READS must land here or the arm is unusable later.
+        "state_open_mode": STATE_OPEN_MODE,
+        "state_no_stated_cap": STATE_NO_STATED_CAP,
+        "state_field_caps": {k: field_cap(k) for k in active_state_fields()},
         "state_fields": list(active_state_fields()),
         "timing_channel": TIMING_CHANNEL,
         "mirror_ban": MIRROR_BAN,
