@@ -92,8 +92,15 @@ check("V2 adds ruled_out", "ruled_out" in fields)
 # have to argue with this gate rather than slip in.
 check("V2 drops `sent` (duplicates durable tool_call message args)", "sent" not in fields)
 check("V2 drops `next` (was folded into `open`)", "next" not in fields)
-check("`open` carries the folded-in intent", "intend to try next" in fields["open"])
-check("`lexicon` invites omission instead of placeholders", "Leave this field out" in fields["lexicon"])
+# ⚠️ ASSERTED REVERT: `open` must stay NARROW. Widening it to carry "what you intend to try
+# next" made it a catch-all and confirmed went unwritten 5/5 turns (glimmer-sv2b-smoke).
+check("`open` stays narrow (hypothesis + falsifier only)",
+      "intend to try next" not in fields["open"] and "falsify" in fields["open"])
+check("`confirmed` wording is the V1 one, untouched",
+      fields["confirmed"] == D.STATE_FIELDS["confirmed"])
+# ⚠️ ASSERTED REVERT: a per-field "leave this out" instruction generalises into a global
+# licence to omit — sv2c wrote NOTHING to any field, 20/20 omitted. Say what to write.
+check("`lexicon` does NOT instruct omission", "Leave this field out" not in fields["lexicon"])
 check("V1 field set is untouched by the revision",
       list(D.STATE_FIELDS) == ["lexicon", "confirmed", "open", "sent"])
 

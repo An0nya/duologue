@@ -762,17 +762,34 @@ STATE_FIELDS_V2 = {
     # Symbols are labels for 8 distinguishable states. No inherent meaning assigned."; the other
     # resubmitted it empty on all 5 turns rather than omitting it. Under pass-through, "leave it
     # out" is a legal move and has to be said out loud, or the model pays budget to say nothing.
-    "lexicon":   ("What each symbol means to you, once you have evidence for a meaning. Leave "
-                  "this field out entirely until you do — do not fill it with placeholders."),
+    # ⚠️⚠️ REVERTED to the V1 wording. The anti-placeholder version ("Leave this field out
+    # entirely until you do — do not fill it with placeholders") DID stop the filler, and then
+    # GENERALISED: the model read it as a licence to omit everything. It is present in exactly
+    # the two collapsed arms and absent from the two healthy ones —
+    #   sv2   6 fields, original wording → 17 updated / 6 omitted
+    #   svlog 5 fields, original wording → 18 updated / 2 omitted
+    #   sv2b  4 fields, anti-placeholder → 5 updated / 15 omitted
+    #   sv2c  4 fields, anti-placeholder → 0 updated / 20 omitted (state block entirely unused)
+    # ⚠️ FIELD COUNT IS CONFOUNDED with the wording across those four arms, and n=1 per config at
+    # temp 0.6. This revert is the one-variable test, not a settled cause.
+    # ⭐ The general lesson, which is bigger than this field: under an optional schema, a
+    # per-field instruction to omit is read as a GLOBAL permission to omit. Say what to write,
+    # not what to leave out.
+    "lexicon":   "What each symbol means to you.",
     # ⭐ THE BEST FIELD, unchanged. In both smoke arms it came back accurate, self-counting
     # ("1/1", "Observed 2 instances"), and every claim in it verified TRUE against the
     # transmission table. Do not touch this wording without a reason.
     "confirmed": "Results that have reproduced, and how many times each has held.",
-    # ⚠️ ABSORBS `next`. As separate fields they duplicated each other almost verbatim —
-    # open="Testing with another single symbol ↑" alongside next="Await response to ↑ probe to
-    # see if incoming remains ♠". One field, because it was always one thought.
-    "open":      ("Hypotheses you are currently testing, what would falsify each, and what you "
-                  "intend to try next."),
+    # ⚠️⚠️ REVERTED TO THE V1 WORDING after glimmer-sv2b-smoke. `next` is still DROPPED (it
+    # duplicated `open` nearly verbatim), but folding its text IN was a regression: with `open`
+    # widened to "...and what you intend to try next" it became the catch-all narrative slot and
+    # CANNIBALISED `confirmed`. Measured: `confirmed` written on 3/5 turns with the narrow
+    # wording, 0/5 with the wide one — while the reasoning that turn contained a full reproduced
+    # I/O table (M2=[S1..S8]→S1×8, M4=[S1]→S2×8) that belonged in it. 15 omitted / 5 updated,
+    # every update on `open`.
+    # ⚠️ INFERENCE, NOT FINDING — n=1 per config at temp 0.6. The re-run holding everything else
+    # fixed is what makes it more than a story; see the labnotes.
+    "open":      "Hypotheses you are currently testing, and what would falsify each.",
     # ⭐ The slot the post-turn note had that the state block did not, and the load-bearing half
     # of SUMMARY_PROMPT rev 3 — rev 2's schema was MEMORYLESS (it asked only about the cycle just
     # completed), which is how agent A revisited one hypothesis for 20+ turns and emitted 4
