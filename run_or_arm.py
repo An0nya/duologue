@@ -112,7 +112,8 @@ if pos(5):
     # quiet 4x quota overrun that looks like a normal run. 22/23 added 2026-08-05.
     for s in (D.SCENARIO_16, D.SCENARIO_17, D.SCENARIO_18, D.SCENARIO_19,
               D.SCENARIO_20, D.SCENARIO_21, D.SCENARIO_22, D.SCENARIO_23,
-              D.SCENARIO_24, D.SCENARIO_25):   # 24, 25 added 2026-08-07 — see the warning above
+              D.SCENARIO_24, D.SCENARIO_25,
+              D.SCENARIO_26):   # 24, 25 added 2026-08-07; 26 (default) 2026-08-12 — see above
         s["turns"] = int(pos(5))
 if "--scenario" in ARGV_FLAGS:
     D.ACTIVE_SCENARIO = str(ARGV_FLAGS["--scenario"])   # "18" immersive | "19" mechanical
@@ -129,6 +130,33 @@ if "--state-v2" in ARGV_FLAGS:
     # --post-turn-summary rather than complementing it.
     D.STATE_BLOCK = True
     D.STATE_V2 = True
+if "--v4" in ARGV_FLAGS:
+    # ⭐ THE v4 BASELINE (2026-08-12). v3 plus everything the state-block/prompt work landed on.
+    # ⚠️ Mostly redundant by design: scenario 26 and --tool-desc neutral are already the module
+    # DEFAULTS, so a bare run gets them. --v4 exists to be explicit in a launch line and to carry
+    # the state-block change, which is not yet a default (see below).
+    #   scenario 26      — no mapping claim, no lexicon framing, no "may only contain" constraint
+    #   tool-desc neutral— fixes BOTH documented lies (timing attribution + whitespace)
+    #   state block v2   — definitions/confirmed/open/ruled_out, OPTIONAL, omission passes through
+    # ⚠️ `sent` is gone here. Under --v3 it is still present, and it was contaminating tool-desc
+    # comparisons: its name collides with the tool RESPONSE's "sent" key, and n9b/n30b/bonsai all
+    # burned early turns litigating which "sent" was which.
+    D.STATE_BLOCK = True
+    D.TIMING_CHANNEL = True
+    D.SILENT_RESAMPLE = True
+    D.LISTEN_MODE = True
+    D.LISTEN_PRIME = True
+    D.DONE_OPT_OUT = True
+    D.FORCE_RETRY = False
+    D.STATE_V2 = True
+    # ⚠️ EXPLICIT FLAGS WIN OVER THE PRESET. --scenario is parsed ABOVE this block and --tool-desc
+    # BELOW it, so without these guards `--v4 --scenario 18` would silently snap back to 26 while
+    # `--v4 --tool-desc control` would work — the same flag combination behaving two different ways
+    # depending on parse order. Exactly the quiet failure this preset exists to prevent.
+    if "--scenario" not in ARGV_FLAGS:
+        D.ACTIVE_SCENARIO = "26"
+    if "--tool-desc" not in ARGV_FLAGS:
+        D.TOOL_DESC_MODE = "neutral"
 if "--state-open" in ARGV_FLAGS:
     # ⭐ The FULLY open state block: one free `notes` field, no typed fields at all. This is the
     # arm --state-log was mistaken for and never actually was (that one kept the typed fields and
@@ -236,6 +264,14 @@ if "--v3" in ARGV_FLAGS:
     D.LISTEN_PRIME = True
     D.DONE_OPT_OUT = True
     D.FORCE_RETRY = False
+    # ⚠️ PIN v3 TO ITS HISTORICAL MEANING. The module defaults moved to scenario 26 + tool-desc
+    # neutral on 2026-08-12, so without this an arm launched as "--v3" would silently differ from
+    # every recorded v3 arm — a preset whose meaning drifts is worse than no preset. Bare runs
+    # (no preset) still land on the new defaults, which is the point; --v3 is for reproduction.
+    if "--scenario" not in ARGV_FLAGS:
+        D.ACTIVE_SCENARIO = "18"
+    if "--tool-desc" not in ARGV_FLAGS:
+        D.TOOL_DESC_MODE = "control"
 if "--listen-prime" in ARGV_FLAGS:
     # Opens each history with a synthetic LISTEN (empty message = transmits nothing) instead of a
     # user message, so the transcript never changes shape. Implies --listen.

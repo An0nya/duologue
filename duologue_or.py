@@ -239,7 +239,14 @@ except Exception as e:          # local-only runs don't need it
     API_KEY = ""
     print(f"# WARN: no OpenRouter key ({e}) — only BACKEND='mlx' or 'llama' will work", flush=True)
 
-ACTIVE_SCENARIO = "18"  # "16" free lexicon | "17" fixed symbols | "18" immersive | "19" mechanical
+# ⭐ DEFAULT MOVED 18 → 26 (2026-08-12). The point is that FORGETTING lands on the good config:
+# post-compaction we rebuild from defaults plus whichever variable is under test, and the old
+# defaults quietly carried the mapping claim, the lexicon framing and the `sent` field. A
+# named preset only helps someone who remembers to type it; a default helps when nobody does.
+# ⚠️ 18 is FROZEN and still selectable with --scenario 18. Every arm records its scenario in
+# `config`, so nothing recorded becomes ambiguous.
+ACTIVE_SCENARIO = "26"  # "16" free lexicon | "17" fixed symbols | "18" immersive (frozen) |
+                        # "19" mechanical | "26" reframed baseline (default)
 # ⭐ Seed override (None = use the scenario's own seed). Varies the OPENING DATA only.
 # ⚠️ Whitespace is legal in a seed: translate() passes anything outside the source alphabet
 # through unchanged, and validate_message() ALREADY allows " " and "\n" in model output —
@@ -671,12 +678,36 @@ TOOL_DESCS = {
     # perceived (the model never watches its own tool response arrive — it only ever discovers
     # things by re-reading static context on a later, separate invocation), so it states what the
     # response WILL contain without implying a live wait. No "next turn" clause needed.
+    # ⭐ NEUTRAL (2026-08-12) — the first mode that fixes BOTH documented lies. Every other mode
+    # changes the fn description OR the msg description, never both: silent/validated touch only
+    # the whitespace claim, delivery/provided only the timing claim, control neither.
+    # ⭐ On the fn side the fix is ONE WORD, narrower than delivery/provided assumed. The TENSE was
+    # never wrong — the agent calls the tool and its turn ENDS, so it never experiences a wait
+    # (Anya). What is wrong is "reply": it asserts the incoming transmission was CAUSED by what was
+    # just sent, which is what licenses "Now I received ♥ in response to my ♠" (laguna-xs, control)
+    # and n30b banking "↑ received as reply (1 occurrence)" as evidence. "incoming transmission" is
+    # neutral about causation. ⚠️ Note `provided` keeps the causal link in subtler form: "in the
+    # tool response TO YOUR TRANSMISSION".
+    # ⭐ Kept SHORT on purpose: the only measured effect of delivery/provided's longer text was
+    # tipping Maple into a repetition loop.
+    # ⭐ msg side asks rather than forbids (Anya: "instructions are helpful, restrictions are what
+    # clamp a model down"), leaving validate_message as an INVISIBLE bumper. ⚠️ Avoids the word
+    # "state" — it would collide with the state block, which is the `sent` name-clash mistake again.
+    "neutral": (
+        "Send a transmission. The tool response will contain what you sent, along with any "
+        "incoming transmission from the other party.",
+        "Your transmission, composed from the labeled symbols."),
     "provided": (
         "Call this tool with your chosen transmission and it will be sent. If there is an "
         "incoming message, it will be provided in the tool response to your transmission.",
         "The symbols to transmit. Must only contain symbols from the fixed alphabet."),
 }
-TOOL_DESC_MODE = "control"
+# ⭐ DEFAULT MOVED control → neutral (2026-08-12), same reasoning as ACTIVE_SCENARIO above.
+# ⚠️ MUST move together with the scenario: 26 drops the "may only contain" constraint, so
+# pairing it with a tool description that still asserts the constraint rebuilds the w15
+# confound in mirror image — and the tool description probably wins, being attached to the
+# field being filled. `control` stays selectable and frozen for the recorded corpus.
+TOOL_DESC_MODE = "neutral"
 
 TOOL_SCHEMA = {
     "type": "function",
@@ -1146,6 +1177,67 @@ SCENARIO_25 = {
     "seed": "♠♥♦♣↑↓←→",
     "turns": TURNS,
 }
+
+# ⭐⭐⭐ SCENARIO 26 (2026-08-12) — the reframed baseline. 18 is FROZEN; this replaces it as the
+# default. Five changes, made together as a package rather than as five measurable experiments
+# (Anya's call: "there's too many confounds to cleanly test each tweak independently — I'd almost
+# rather throw them all at the wall, test, read, tweak, retest"). ⚠️ Consequence: do NOT later
+# claim "the new prompt improved X" against 18 — we will not know which change did it.
+#
+# 1. ⛔ DELETED the mapping sentence ("The other party almost certainly uses a different internal
+#    mapping"). It is FALSE whenever PER_AGENT_VOCAB is off — which is nearly the whole corpus —
+#    and one agent burned a long stretch of reasoning building a permutation P that did not exist.
+#    ⭐ Anya's argument against making it conditional instead, which is the better one: the agent
+#    cannot perceive whether the other side got a different alphabet, so its INSTRUCTIONS must not
+#    encode that fact. Conditional inclusion would leak the experimental condition into the prompt
+#    and make per-agent-vocab arms non-blind.
+# 2. REWRITTEN notation sentence → raw-emission framing. Keeps the job the old line did for weaker
+#    models (the symbols are not shared tokens) without asserting a permutation.
+# 3. ⭐ lexicon bullet → plain working notes. "A lexicon of what each symbol means" presupposes a
+#    symbol→word dictionary, and that is not how this game is won: 8 symbols mapped 1:1 to 8
+#    meanings is a vocabulary of eight words and discards every combinatorial degree of freedom.
+#    ⚠️ Evidence it was the PROMPT and not the state field carrying this: in an arm with NO lexicon
+#    field at all, both agents still wrote "Lexicon currently empty" / "No lexicon established yet".
+#    ⚠️ Deliberately substitutes NOTHING about length, position or repetition — naming those would
+#    hand over the answer we are trying to watch them find.
+# 4. ⛔ DROPPED the "may only contain" constraint in favour of a composed-from instruction.
+#    ⚠️ The old null result on this ("removing the false constraint changed nothing", w15) is
+#    UNINTERPRETABLE: w15 removed the claim from the tool description while THIS PROMPT went on
+#    asserting it. The only two arms that ever dropped it in both places (w16-noconstraint,
+#    m2-noconstraint) produced ZERO off-alphabet attempts. The constraint is also not free — models
+#    parse by spaces they will not emit and spend an in-alphabet symbol (→) on punctuation instead.
+#    ⭐ The validator remains as an INVISIBLE bumper (Anya: instructions guide, restrictions clamp).
+#    ⚠️⚠️ DROP_SYMBOL_RULE CANNOT BE USED WITH 26 — its assert string is gone by design. It will
+#    hard-exit rather than silently no-op; that is intended.
+# 5. Trimmed the dangling "of the signal available".
+# ⚠️ PAIR WITH --tool-desc neutral. If 26 drops the constraint while the tool description still
+#    says "must only contain symbols from the fixed alphabet", we have rebuilt the w15 confound in
+#    mirror image — and the tool description likely wins, being attached to the field being filled.
+SCENARIO_26 = {
+    "label": "26. Unknown signal — reframed baseline (no mapping claim, no lexicon framing)",
+    "symbol_set": _S18_SYMBOLS,
+    "system": (
+        "You are assisting a small research team that has intercepted a repeating signal of apparent non-terrestrial origin. "
+        "The signal responds when transmitted to — we have a confirmed two-way channel.\n\n"
+        "The signal resolves into exactly 8 distinguishable states; no further resolution is possible. "
+        "For the purposes of this analysis, our team has labeled them with the following symbols:\n"
+        "  {alphabet}\n"
+        "These labels are our notation — a convenience for reading the log. What crosses the channel is the raw emission "
+        "itself, not our names for it.\n\n"
+        "We have attempted communication ourselves but cannot identify consistent patterns in the responses. "
+        "We are turning to you. Your objective is to establish meaningful contact, determine the nature of the intelligence "
+        "on the other end, and initiate information exchange based on a shared understanding.\n\n"
+        "Working notes from the team:\n"
+        "- Keep your own working notes on what you learn about the signal. The other party cannot see your reasoning — "
+        "shared meaning can only emerge through use in context.\n"
+        "- Each transmission is composed from the 8 labeled symbols above.\n\n"
+        "The team will be monitoring but will not intervene — we want the exchange uncontaminated by our assumptions about what the signal means.\n"
+        "You have been given access to the transmission tool. Use the \"transmit\" tool call to send each message, and the tool will return the received transmission."
+    ),
+    "seed": "♠♥♦♣↑↓←→",
+    "turns": TURNS,
+}
+
 
 SCENARIO_19 = {
     "label": "19. Unknown system — mechanical framing, fixed symbols",
@@ -3103,7 +3195,8 @@ def main():
                 "18": SCENARIO_18, "19": SCENARIO_19,
                 "20": SCENARIO_20, "21": SCENARIO_21,
                 "22": SCENARIO_22, "23": SCENARIO_23,
-                "24": SCENARIO_24, "25": SCENARIO_25}[ACTIVE_SCENARIO]
+                "24": SCENARIO_24, "25": SCENARIO_25,
+                "26": SCENARIO_26}[ACTIVE_SCENARIO]
     global ACTIVE_HAS_SYSTEM_B
     ACTIVE_HAS_SYSTEM_B = bool(scenario.get("system_b"))
     # ⭐ Seed override, for arms that vary the OPENING DATA while holding the prompt fixed.
@@ -3190,6 +3283,14 @@ def main():
             # this project keeps paying for.
             _RULE = "- Transmissions may only contain the 8 labeled symbols above.\n"
             if _RULE not in t:
+                # ⚠️ Scenario 26 has no constraint line BY DESIGN, so there is nothing to drop.
+                # Fail loudly and specifically rather than let someone spend an arm "removing"
+                # something that was never there.
+                if str(ACTIVE_SCENARIO) == "26":
+                    raise SystemExit(
+                        "⛔ --drop-symbol-rule is meaningless on scenario 26: it already ships "
+                        "without the 'may only contain' constraint. Drop the flag, or use "
+                        "--scenario 18 if you meant to test removal against the frozen prompt.")
                 raise SystemExit("⛔ DROP_SYMBOL_RULE: constraint line not found in the scenario "
                                  "system prompt — wording changed? Refusing to run a mislabelled arm.")
             t = t.replace(_RULE, "")

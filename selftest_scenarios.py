@@ -54,7 +54,8 @@ for k in ("20", "21"):
     try:
         D.ACTIVE_SCENARIO = k
         s = {"16": D.SCENARIO_16, "17": D.SCENARIO_17, "18": D.SCENARIO_18,
-             "19": D.SCENARIO_19, "20": D.SCENARIO_20, "21": D.SCENARIO_21}[k]
+             "19": D.SCENARIO_19, "20": D.SCENARIO_20, "21": D.SCENARIO_21,
+             "26": D.SCENARIO_26}[k]
         check(f"scenario {k} registered", True)
         check(f"scenario {k} has symbol_set", bool(s.get("symbol_set")))
         check(f"scenario {k} templates {{alphabet}}", "{alphabet}" in s["system"])

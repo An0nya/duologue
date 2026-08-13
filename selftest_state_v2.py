@@ -56,6 +56,10 @@ for flags in ({"STATE_BLOCK": True},
     for mod in (D, prev):
         mod.STATE_V2 = False
         mod.STATE_LOG_MODE = False
+        # ⚠️ Pin the tool-desc mode: the module DEFAULT moved control→neutral on 2026-08-12, and
+        # this gate is about the STATE_V2 change only. Without pinning, it would fail for the
+        # wrong reason and hide whatever it was built to catch.
+        mod.TOOL_DESC_MODE = "control"
         for k in ("STATE_BLOCK", "LISTEN_MODE", "PREDICT_MODE", "DONE_OPT_OUT", "DELAY_CONTROL"):
             setattr(mod, k, flags.get(k, False))
     a = json.dumps(D.tool_schema(), sort_keys=True, ensure_ascii=False)
