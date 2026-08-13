@@ -218,5 +218,27 @@ check("framing teaches the pass-through move",
 
 D.STATE_V2 = False
 D.STATE_LOG_MODE = False
+# ── LABEL_REASONING ──────────────────────────────────────────────────────────
+print("\n[effect] LABEL_REASONING")
+D.LABEL_REASONING = False
+off = D._assistant_msg("RC\nCONTENT", "RC", "CONTENT", [])
+check("off is byte-identical to the pre-change merge (corpus safe)",
+      off == {"role": "assistant", "content": "RC\nCONTENT", "tool_calls": []}, detail=str(off))
+D.LABEL_REASONING = True
+on = D._assistant_msg("RC\nCONTENT", "RC", "CONTENT", [])["content"]
+check("on marks the reasoning span", on.startswith(D.REASONING_LABEL_OPEN)
+      and D.REASONING_LABEL_CLOSE in on)
+check("on keeps BOTH the reasoning and the spoken content",
+      "RC" in on and on.rstrip().endswith("CONTENT"), detail=repr(on))
+check("reasoning-only turns are still labelled",
+      D.REASONING_LABEL_OPEN in D._assistant_msg("RC", "RC", "", [])["content"])
+# ⚠️ The <think>-recovery case: rc is a SUBSTRING of content, so re-merging would DUPLICATE it.
+dup = D._assistant_msg("<think>T</think>SAID", "T", "<think>T</think>SAID", [])["content"]
+check("think-tag-recovered turns are left alone (no duplication)",
+      dup == "<think>T</think>SAID" and D.REASONING_LABEL_OPEN not in dup, detail=repr(dup))
+check("label uses no markup a template could strip",
+      "<" not in D.REASONING_LABEL_OPEN and ">" not in D.REASONING_LABEL_OPEN)
+D.LABEL_REASONING = False
+
 print("\n" + ("⛔ FAIL: " + ", ".join(FAILS) if FAILS else "GATE PASS"))
 sys.exit(1 if FAILS else 0)

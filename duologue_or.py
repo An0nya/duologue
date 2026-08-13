@@ -2674,6 +2674,42 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
              f"falling back to trimming\n")
 
 
+# ⭐⭐ LABEL_REASONING (2026-08-13) — make the provenance VISIBLE when SPLIT_REASONING is off.
+#
+# The defect: with split off, `hist_content = rc + "\n" + content` and the whole thing is stored
+# as `assistant.content`. The model re-reads its own private deliberation as ordinary spoken
+# output, joined by a bare newline with no boundary. Real example (lightning, v4 arm): content
+# holds "That's interesting - they're repeating what I sent. Let me try sending something
+# different..." — deliberation, in the field reserved for what was said.
+# ⚠️ SCOPE: split_reasoning is False for EVERY OpenRouter arm ever run, and 8 of 9 OR models
+# return reasoning in a separate API field. So the entire cloud corpus has been feeding models
+# their own reasoning back as speech. Glimmer is the only model where we noticed, because it is
+# the only one that reacted — by going silent from turn 2 (source=neither, 50 turns).
+#
+# ⚠️ WHY NOT JUST RELABEL TO `reasoning_content` (i.e. turn split on)? Because that is the
+# UNVERIFIED path: a template that does not read the field back drops the text ENTIRELY, which is
+# strictly worse than mislabelling it. Verified on exactly 2 of 33 models in the corpus, and
+# OpenRouter exposes no template to check. Marking inside `content` cannot drop anything.
+# ⚠️ WHY NOT <think> TAGS, which the harness already parses out of content? Many chat templates
+# STRIP think-blocks from history — that reintroduces the drop through a different door.
+# ⭐ So: an inert plain-text label no template special-cases, in the scenario's own "working
+# notes" register so it does not read as a system intrusion mid-transcript.
+# ⚠️ CONTAMINATING — it changes what the model reads. Off reproduces the corpus byte-identically.
+LABEL_REASONING = False
+REASONING_LABEL_OPEN  = "[working notes — thinking, not transmitted]"
+REASONING_LABEL_CLOSE = "[end working notes]"
+
+def _label_reasoning(rc, content):
+    """Merge rc+content with the reasoning portion explicitly marked.
+
+    ⚠️ Only fires when there IS something to disambiguate. If the turn produced reasoning alone,
+    the label still goes on — "all of this was thinking" is exactly the fact being lost today."""
+    if not rc:
+        return content
+    marked = f"{REASONING_LABEL_OPEN}\n{rc}\n{REASONING_LABEL_CLOSE}"
+    return f"{marked}\n{content}" if content else marked
+
+
 def _assistant_msg(hist_content, rc, content, tool_calls):
     """Build the assistant history entry for one turn — the ONLY place that decides whether
     reasoning and content stay separate or get merged.
@@ -2685,6 +2721,13 @@ def _assistant_msg(hist_content, rc, content, tool_calls):
     See the SPLIT_REASONING comment at the top of the file for why this exists.
     """
     if not SPLIT_REASONING:
+        # ⚠️ LABEL_REASONING re-derives from (rc, content) instead of using the pre-merged
+        # hist_content, because hist_content has already lost the boundary. When rc was recovered
+        # from <think> tags inside content, rc is a SUBSTRING of content — re-merging would
+        # duplicate it, so that case is left alone (hist_content preserves the tags verbatim).
+        if LABEL_REASONING and rc and rc not in (content or ""):
+            return {"role": "assistant", "content": _label_reasoning(rc, content),
+                    "tool_calls": tool_calls}
         return {"role": "assistant", "content": hist_content, "tool_calls": tool_calls}
     msg = {"role": "assistant", "content": content, "tool_calls": tool_calls}
     if rc:
@@ -3147,6 +3190,7 @@ def current_config(scenario_key):
         "delay_control": DELAY_CONTROL,
         # ⭐ Changes what the model READS BACK as its own history — contaminating, asserted below.
         "split_reasoning": SPLIT_REASONING,
+        "label_reasoning": LABEL_REASONING,
         # ⭐ Changes the CONTENT of the rejection the model reads — contaminating, asserted below.
         "verbose_reject": VERBOSE_REJECT,
         # ⭐ POST_TURN_SUMMARY arm identity. All three modes change what the model re-reads.

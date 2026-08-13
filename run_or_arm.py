@@ -204,6 +204,12 @@ if "--summary-lag" in ARGV_FLAGS:
 if D.STATE_V2 and D.POST_TURN_SUMMARY:
     raise SystemExit("⛔ --state-v2/--state-log and --post-turn-summary are mutually exclusive: "
                      "V2 exists to move the note INTO the state block. Pick one.")
+if "--label-reasoning" in ARGV_FLAGS:
+    # ⭐ Mark reasoning inside `content` so the model can tell its own thinking from its speech,
+    # without the drop risk that --split-reasoning carries on unverified templates.
+    # ⚠️ CONTAMINATING. Mutually exclusive with --split-reasoning (which solves it properly where
+    # the template is known to read reasoning_content back).
+    D.LABEL_REASONING = True
 if "--split-reasoning" in ARGV_FLAGS:
     # ⭐ Store reasoning and content as separate history fields instead of one merged string.
     # ⚠️ OPT-IN PER MODEL — only enable on a model whose chat template actually reads
@@ -211,6 +217,10 @@ if "--split-reasoning" in ARGV_FLAGS:
     # A template that ignores it drops the reasoning entirely. See duologue_or.py's
     # SPLIT_REASONING comment.
     D.SPLIT_REASONING = True
+    if D.LABEL_REASONING:
+        raise SystemExit("⛔ --split-reasoning and --label-reasoning are mutually exclusive: "
+                         "split puts reasoning in its own field, label marks it inside content. "
+                         "Doing both would mark text that is no longer merged.")
 if "--stream" in ARGV_FLAGS:
     # ⚠️ Wired for openrouter and llama — see STREAM_DEBUG's comment in duologue_or.py.
     D.STREAM_DEBUG = True
