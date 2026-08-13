@@ -3196,7 +3196,19 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  # without the flag hands the model a different contract. Same class as the
                  # tool_desc_mode gap; missed on the first pass because only the FEEDBACK variant
                  # was listed.
-                 "predict_mode")
+                 "predict_mode",
+                 # ⭐⭐ Added 2026-08-13. Every one of these changes what the model READS, and none
+                 # was gated — a resume with the wrong flags would have swapped the field set or the
+                 # history shape mid-run while the gate reported ✅. Same class as `split_reasoning`,
+                 # which was listed; `label_reasoning` does the same job to the same messages.
+                 #   state_fields        — THE measurement instrument. Gating the list itself
+                 #                         catches any field-set change however it was produced.
+                 #   state_v2 / _log_ / _open_mode  — which field set is in force
+                 #   state_no_stated_cap — the budget the model is told
+                 #   state_diff_history  — what history survives compression
+                 #   label_reasoning     — rewrites the shape of every assistant message
+                 "state_fields", "state_v2", "state_log_mode", "state_open_mode",
+                 "state_no_stated_cap", "state_diff_history", "label_reasoning")
 
 
 def current_config(scenario_key):

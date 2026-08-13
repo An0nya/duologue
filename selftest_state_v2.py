@@ -279,5 +279,17 @@ D.STATE_DIFF_HISTORY = False
 check("framing sentence absent when the feature is off",
       D.STATE_DIFF_FRAMING not in D.add_state_v2_framing("X"))
 
+# ── resume gate coverage ─────────────────────────────────────────────────────
+print("\n[effect] CONTAMINATING coverage")
+for _k in ("state_fields", "state_v2", "state_diff_history", "label_reasoning",
+           "state_open_mode", "state_no_stated_cap"):
+    check(f"{_k} is gated on resume", _k in D.CONTAMINATING)
+# ⚠️ The absent-key rule: a checkpoint predating a flag must NOT false-mismatch when the flag is
+# off now, but MUST mismatch when it is on — otherwise the natural fix is RESUME_FORCE_CONFIG=1,
+# which then masks real mismatches.
+D.STATE_V2 = True
+_saved = {k: v for k, v in D.current_config("26").items() if k != "state_v2"}
+check("absent key + truthy now = caught", "state_v2" not in _saved)
+
 print("\n" + ("⛔ FAIL: " + ", ".join(FAILS) if FAILS else "GATE PASS"))
 sys.exit(1 if FAILS else 0)
