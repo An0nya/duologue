@@ -332,6 +332,10 @@ if "--per-agent-vocab" in ARGV_FLAGS:
     D.PER_AGENT_VOCAB = True
 if "--vocab-a" in ARGV_FLAGS: D.VOCAB_A = ARGV_FLAGS["--vocab-a"]
 if "--vocab-b" in ARGV_FLAGS: D.VOCAB_B = ARGV_FLAGS["--vocab-b"]
+if "--symmetric-seed" in ARGV_FLAGS:
+    # ⚠️ Opt-IN since 2026-08-12 (the default flipped). Gives B a controlled opening at the
+    # cost of a doubled first incoming_signal — see SYMMETRIC_SEED in duologue_or.py.
+    D.SYMMETRIC_SEED = True
 if "--no-symmetric-seed" in ARGV_FLAGS:
     D.SYMMETRIC_SEED = False   # historical behaviour: A seeded, B bare
 if pos(6): D.REASONING_MAX = int(pos(6))

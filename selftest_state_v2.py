@@ -100,8 +100,16 @@ check("V2 drops `next` (was folded into `open`)", "next" not in fields)
 # next" made it a catch-all and confirmed went unwritten 5/5 turns (glimmer-sv2b-smoke).
 check("`open` stays narrow (hypothesis + falsifier only)",
       "intend to try next" not in fields["open"] and "falsify" in fields["open"])
-check("`confirmed` wording is the V1 one, untouched",
-      fields["confirmed"] == D.STATE_FIELDS["confirmed"])
+# ⚠️ `confirmed` DELIBERATELY DIVERGES from V1 as of 2026-08-13: V1's "Results that have
+# reproduced" invited banking a fitted rule as a fact (gemma's 8/8-then-0/3 formula).
+check("`confirmed` is observational, not results-shaped",
+      "Observations that have reproduced" in fields["confirmed"]
+      and fields["confirmed"] != D.STATE_FIELDS["confirmed"])
+check("`ruled_out` is about failed predictions (gives it an inflow)",
+      "stopped predicting" in fields["ruled_out"])
+check("neither reworded field uses a prohibition",
+      not any(x in fields["confirmed"] + fields["ruled_out"]
+              for x in ("do not", "Do not", "never", "only if")))
 # ⚠️ ASSERTED REVERT: a per-field "leave this out" instruction generalises into a global
 # licence to omit — sv2c wrote NOTHING to any field, 20/20 omitted. Say what to write.
 check("`definitions` replaces `lexicon` (symbol-dictionary red herring)",

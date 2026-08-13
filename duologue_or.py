@@ -144,7 +144,20 @@ FORCE_RETRY = True
 REPETITION_PENALTY = None
 # Experiment 7: seed BOTH agents with the scenario opener. Off = the historical asymmetric
 # behaviour (A seeded, B bare) that every run in the existing corpus used. See hist_b.
-SYMMETRIC_SEED = True
+# ⭐ DEFAULT FLIPPED True → False (2026-08-12, Anya: "no-symmetric-seed is the better default,
+# but unsetting that is a useful fallback sometimes"). Both settings cost something and we are
+# choosing which cost to pay by default:
+#   ON  — B's first tool result carries TWO incoming signals (the seed AND A's opener). Under
+#         LISTEN_PRIME that lands as a two-element `incoming_signal` list, and gemma-4-31b read
+#         it as the signal itself repeating: "The signal is repeating: ♠♥♦♣↑↓←→ twice." B's
+#         first observation about the channel was an artifact of the handover.
+#   OFF — B starts with nothing, so its opening context is a function of whatever A happens to
+#         transmit, i.e. uncontrolled ACROSS RUNS. This is the problem SYMMETRIC_SEED was added
+#         to fix on 2026-08-03, and turning it off brings that back. Measured then: A opened
+#         with the full alphabet in 7 of 7 cloud arms on scenario 18, so B usually gets a
+#         serviceable seed by luck — but scenario 19 broke that (A opened with a bare "♠").
+# ⚠️ Re-enable with --symmetric-seed when B's opening condition needs to be controlled.
+SYMMETRIC_SEED = False
 # Experiment 3: an echoed signal is transmitted but NOT delivered — partner sees silence.
 # Composes with any scenario (it's a property of the channel, not the framing), so it can
 # be run on top of both frames rather than becoming a third frame.
@@ -818,10 +831,18 @@ STATE_FIELDS_V2 = {
     # handing the model the answer, which contaminates the thing we are trying to observe.
     "definitions": ("Your working definitions — what any symbol, sequence, or structure means to "
                     "you."),
-    # ⭐ THE BEST FIELD, unchanged. In both smoke arms it came back accurate, self-counting
-    # ("1/1", "Observed 2 instances"), and every claim in it verified TRUE against the
-    # transmission table. Do not touch this wording without a reason.
-    "confirmed": "Results that have reproduced, and how many times each has held.",
+    # ⚠️ REWORDED 2026-08-13 (V2 ONLY — V1's STATE_FIELDS stays frozen; an earlier attempt at this
+    # edit hit the V1 dict first and the identity gate caught it). "Results that have reproduced,
+    # and how many times each has held" invited banking a DERIVED RULE as a fact: gemma-4-31b put
+    # `StartIndex = (Sum + Length + Constant) mod 8` here, and by that wording a rule matching 8
+    # times has "held 8 times". It held 8/8 then missed 3/3 — the partner was simply counting
+    # 0,1,2,3,4,5, and the 2-parameter formula absorbed the rest.
+    # ⭐ Now explicitly OBSERVATIONAL, so rules stay in `open` (where hypotheses live) and their
+    # death has somewhere to go. Lifecycle: open proposes → confirmed records what was seen →
+    # ruled_out retires what failed.
+    # ⚠️ Everything good about the old field must survive this: it was accurate and self-counting
+    # ("1/1", "Observed 2 instances") in every arm, so "how many times it has held" is kept.
+    "confirmed": "Observations that have reproduced — the raw result and how many times it has held.",
     # ⚠️⚠️ REVERTED TO THE V1 WORDING after glimmer-sv2b-smoke. `next` is still DROPPED (it
     # duplicated `open` nearly verbatim), but folding its text IN was a regression: with `open`
     # widened to "...and what you intend to try next" it became the catch-all narrative slot and
@@ -837,7 +858,13 @@ STATE_FIELDS_V2 = {
     # completed), which is how agent A revisited one hypothesis for 20+ turns and emitted 4
     # byte-identical notes. ⚠️ STILL UNTESTED: both 5-turn arms omitted it every turn, correctly
     # — nothing had been eliminated yet. It needs a long arm to evaluate at all.
-    "ruled_out": "What you have tested and eliminated, and what eliminated it.",
+    # ⚠️ REWORDED 2026-08-13 to give the field an INFLOW rather than a stronger description.
+    # Evidence it needed one: unused by gemma (both agents) and laguna (both), and by lightning's
+    # agent A — used well by exactly one agent in ten, lightning's B ("The adjacent-pair
+    # exploration is complete — after 7 pairs, the other party responds with single symbols",
+    # verified TRUE). ⭐ Pairing it with the observational `confirmed` above means a rule that
+    # stops predicting has a natural destination instead of silently going stale in `confirmed`.
+    "ruled_out": "Expectations that stopped predicting, and what broke them.",
     # ⚠️ `sent` DROPPED (Anya's call, 2026-08-12: "sent is probably a pointless field since each
     # agent can see its history anyway"). Confirmed in the harness, not just by intuition:
     # build_send_history keeps `message` in the tool_call args at EVERY trim level
