@@ -345,6 +345,14 @@ LISTEN_PRIME = False
 DONE_DECLARED = {}
 # ⭐ Rejection fossil record for this arm — persisted into the checkpoint.
 REJECTIONS = []
+# ⭐⭐ STATE_V2 pass-through telemetry: one row per turn, {"turn", "agent", "moves": {field:
+# updated|unchanged|cleared|omitted}}. Saved into the checkpoint alongside REJECTIONS because the
+# state files are the only programmatically searchable index of the corpus.
+# ⚠️ WITHOUT THIS, PASS-THROUGH IS A HIDDEN FAILURE. "The model stopped curating" and "the model
+# is content with what it wrote" produce an identical state block; only the move sequence tells
+# them apart. ⚠️ Like REJECTIONS, this is NOT restored on resume — a resumed arm's rows start at
+# the resume point.
+STATE_MOVES = []
 # ⭐ DELAY_CONTROL — an explicit `delay_ms` parameter on transmit, reported to the PARTNER as the
 # channel latency. Replaces the reasoning-length-derived value when on.
 # ⚠️ WHY EXPLICIT RATHER THAN IMPLICIT (Anya, 2026-08-08): the implicit channel is latency =
@@ -724,6 +732,80 @@ STATE_FIELDS = {
     "sent":      "Signals you have already transmitted.",
 }
 
+# ⭐⭐⭐ STATE_V2 (2026-08-12) — the state block ABSORBS the post-turn summary.
+#
+# Why, and it is a structural argument rather than a tuning one. POST_TURN_SUMMARY asks for the
+# note AFTER the agent transmits — a position in the loop where the partner has not answered yet.
+# Measured on `glimmer-pts-eager2`: A.incoming[i] == B.sent[i] for all 13 rounds, so 10 of 13 of
+# A's notes correctly opened by disclaiming their own emptiness ("I have not yet received a
+# reply"). The mechanism cannot record what came back, because at write time nothing has.
+# The state block is written INSIDE the tool call — i.e. AFTER reading the incoming signal. Same
+# information, one position earlier, strictly better informed. No wording fixes the note's
+# position and none is needed for the state block's.
+# ⭐ Second, cheaper reason: no second generation per turn. POST_TURN_SUMMARY doubles requests,
+# which is ~half the wall-clock of a local Glimmer arm and real quota on a rate-limited free tier.
+# ⭐ Third: an EDITED FIELD BEATS AN APPEND-ONLY STREAM. A wrong state entry is corrected next
+# turn; a wrong note is permanent, and under `eager` it is the agent's only memory of its past.
+#
+# ⚠️ STATE_FIELDS is versioned rather than edited, because its own warning above is right: the
+# dict is the instrument. V2 is opt-in via --state-v2, so every arm in the corpus replays against
+# the four-field instrument byte-identically.
+STATE_V2 = False
+STATE_FIELDS_V2 = {
+    **STATE_FIELDS,
+    # ⭐ The two slots the post-turn note had that the state block did not. "ruled out" was the
+    # load-bearing half of SUMMARY_PROMPT rev 3 — rev 2's schema was MEMORYLESS (it asked only
+    # about the cycle just completed), which is how agent A revisited one hypothesis for 20+
+    # turns and emitted 4 byte-identical notes.
+    "ruled_out": "What you have tested and eliminated, and what eliminated it.",
+    "next":      "What you intend to try next, and why.",
+}
+
+# ⭐ STATE_LOG_MODE — the LOOSE variant of V2 (Anya, 2026-08-12: "I'd try a free text log as an
+# option to see what the model does with it, but that's likely too loose"). Same four base
+# fields; `ruled_out` + `next` collapse into ONE open slot. Held as a variant rather than a
+# separate mode so typed-vs-free is a single-variable comparison — everything else (pass-through,
+# telemetry, prompt framing, budget) is identical.
+# ⚠️ The known cost is countability: the state block exists so that "abandoned a confirmed
+# result" is a line that disappeared between turn N and N+1, and a free-text slot is exactly the
+# unstructured thing the typed fields were carved out of. Expected to underperform on the
+# measurement even if the model likes writing it. That is the thing worth finding out.
+STATE_LOG_MODE = False
+STATE_FIELDS_LOG = {
+    **STATE_FIELDS,
+    "log": ("Your own working notes for this turn, in your own words — what you concluded, what "
+            "you have ruled out, what you intend to try next."),
+}
+
+STATE_V2_FRAMING = (
+    "\n\nA note on your own record-keeping. Your working notes travel with you from turn to turn; "
+    "your private reasoning may not. As this exchange runs long, your earlier thinking may be "
+    "compressed or lost, and the fields you fill in the transmit call are what persists. Keep "
+    "them as you would a station log — write them for a version of yourself that no longer "
+    "remembers how it got here. You do not need to rewrite every field every turn: leave a field "
+    "out to keep it as it is, and spend your effort on whatever actually changed.")
+
+def add_state_v2_framing(t):
+    """Append the STATE_V2 framing to a system prompt. Module-level so the gate can call it —
+    _sys_for is a closure and cannot be tested from outside the run."""
+    return t + STATE_V2_FRAMING if STATE_V2 else t
+
+# ⚠️ Per-field cap override. `log` absorbs what used to be a whole station-log note, and rev-3
+# notes ran a MEDIAN of 574 chars — the flat 400 would have cut the majority of them mid-sentence
+# and we would have measured the truncation, not the model. Typed fields keep 400: they are
+# single-topic and Glimmer holds a stated budget well.
+STATE_FIELD_CHARS_BY_NAME = {"log": 800}
+def field_cap(name):
+    return STATE_FIELD_CHARS_BY_NAME.get(name, STATE_FIELD_CHARS)
+
+def active_state_fields():
+    """The state field set in force. ⚠️ Never iterate STATE_FIELDS directly — a site that does
+    will silently ignore the V2 fields, producing an arm that advertises them in the schema and
+    then drops whatever the model writes into them."""
+    if STATE_LOG_MODE:
+        return STATE_FIELDS_LOG
+    return STATE_FIELDS_V2 if STATE_V2 else STATE_FIELDS
+
 def tool_schema():
     """TOOL_SCHEMA, plus the state fields when STATE_BLOCK is on.
 
@@ -783,19 +865,42 @@ def tool_schema():
             schema["function"]["parameters"]["required"] = (
                 ([] if LISTEN_MODE else ["message"]) + (["expect"] if PREDICT_MODE else []))
         return schema
-    for name, desc in STATE_FIELDS.items():
-        props[name] = {"type": "string",
-                       "description": f"{desc} Rewrite in full each turn — this REPLACES your "
-                                      f"previous entry, it is not appended to. "
-                                      f"Max {STATE_FIELD_CHARS} characters."}
+    for name, desc in active_state_fields().items():
+        if STATE_V2:
+            # ⭐ PASS-THROUGH, EXPLAINED IN THE CONTRACT (Anya's call 2026-08-12: "make the
+            # passthrough explained in the tool description so the model knows how to use it").
+            # Without this the model has no way to know that omitting a field is a legal move
+            # rather than a lapse — and the whole point of V2 is that it should be able to leave
+            # a stable field alone and spend its budget on the one that changed.
+            # ⚠️ Deliberately hedged/permissive, not enforced (Anya): we are setting the model up
+            # to use the feature, not compelling it. Hard enforcement (`required`) is held in
+            # reserve for models that will not engage. That is why these are NOT in `required`
+            # below — see the assignment.
+            props[name] = {
+                "type": "string",
+                "description": (f"{desc} This is your own record and it PERSISTS between turns. "
+                                f"Whatever you write here REPLACES your previous entry for this "
+                                f"field — it is not appended to. Leave the field out entirely to "
+                                f"keep your previous entry unchanged; send it empty to erase it. "
+                                f"Around {field_cap(name)} characters."),
+            }
+        else:
+            props[name] = {"type": "string",
+                           "description": f"{desc} Rewrite in full each turn — this REPLACES your "
+                                          f"previous entry, it is not appended to. "
+                                          f"Max {STATE_FIELD_CHARS} characters."}
     # ⚠️ This ASSIGNMENT (not append) runs after the PREDICT_MODE block and used to drop `expect`
     # from `required` — the field would then be optional and models would skip it, silently
     # producing an arm with PREDICT_MODE on and almost no predictions to score. Build the list
     # here, once, from every enabled condition.
     # ⚠️ Under LISTEN_MODE `message` is intentionally NOT required — an empty message is the
     # listen action, and requiring it would make silence impossible to express.
+    # ⚠️ Under STATE_V2 the state fields are deliberately NOT required — omission is the
+    # pass-through move and `required` would make it impossible to express. This is the one place
+    # the V1 docstring above ("required, which composes with FORCE_RETRY") stops being true.
     schema["function"]["parameters"]["required"] = (
-        ([] if LISTEN_MODE else ["message"]) + list(STATE_FIELDS)
+        ([] if LISTEN_MODE else ["message"])
+        + ([] if STATE_V2 else list(STATE_FIELDS))
         + (["expect"] if PREDICT_MODE else []))
     return schema
 
@@ -1962,19 +2067,86 @@ def mark_undelivered(hist, note):
 # ── Tool call helpers ──────────────────────────────────────────────────────
 
 def state_from(args):
-    """Build the state block from tool args. Extracted so the LISTEN branch can populate state
-    without duplicating the (defensively written) coercion logic below."""
+    """Build the state block from tool args. THE ONLY PARSER — the LISTEN branch and the normal
+    transmit branch both come here.
+
+    ⚠️ FIXED 2026-08-12: there used to be a second, inline copy of this logic in
+    process_tool_calls, and the two had already DRIFTED — this one truncated silently, the inline
+    one appended " …[TRUNCATED]". Silent truncation is the worse of the two (it is
+    indistinguishable from the model choosing to write less, which is the exact thing the state
+    block is built to measure), so the announcing behaviour wins on both paths. Harness bug,
+    fixed by default rather than behind a flag.
+
+    ⭐ Under STATE_V2 the return is PARTIAL: a field the model did not supply is ABSENT from the
+    dict, not present-and-empty. That distinction is the whole pass-through mechanism, and the
+    caller is responsible for merging. Under V1 the return is always complete (missing → ""),
+    byte-identical to the corpus behaviour."""
     out = {}
-    for name in STATE_FIELDS:
+    for name in active_state_fields():
+        if STATE_V2 and name not in args:
+            continue          # ⭐ omitted → caller keeps the previous value
         raw_v = args.get(name)
         if raw_v is None:
-            out[name] = ""
+            v = ""
         elif isinstance(raw_v, str):
-            out[name] = raw_v.strip()
+            v = raw_v.strip()
         else:
-            out[name] = json.dumps(raw_v, ensure_ascii=False)
-        out[name] = out[name][:STATE_FIELD_CHARS]
+            # ⚠️ FIXED 2026-08-05. Gemma-4-12B returned lexicon as a nested OBJECT and .strip()
+            # raised AttributeError, killing the ENTIRE ARM. Serialise rather than str(), which
+            # emits Python repr with single quotes — neither valid JSON nor what the model wrote.
+            v = json.dumps(raw_v, ensure_ascii=False)
+        cap = field_cap(name)
+        if len(v) > cap:
+            v = v[:cap] + " …[TRUNCATED]"
+        out[name] = v
     return out
+
+def merge_state(state, new_state):
+    """Fold a parsed state block into the agent's carried state. Returns per-field status.
+
+    ⚠️⚠️ PASS-THROUGH DESTROYS THE COLLAPSE METRIC IF IT IS SILENT. Carrying a field forward
+    makes "the model stopped curating" look identical to "the model is happy with what it wrote"
+    — and the state-block collapse is the single most-cited measurement in this project. So every
+    turn records which of the four moves each field took. Without this we would have traded a
+    VISIBLE failure for a HIDDEN one.
+
+    Four statuses, not three:
+      updated   — a new, different value
+      unchanged — supplied, byte-identical to what was already there
+      cleared   — supplied EMPTY, i.e. a deliberate erase (still legal under V2)
+      omitted   — key absent from the tool call: pass-through
+    ⭐ `cleared` only exists under V2. Under V1 an omitted key arrives as "" and is
+    indistinguishable from an erase — which is precisely the ambiguity V2 removes."""
+    status = {}
+    for name in active_state_fields():
+        if name not in (new_state or {}):
+            status[name] = "omitted"
+            continue
+        v, old = new_state[name], state.get(name, "")
+        if v == old:
+            status[name] = "unchanged"
+        elif not v:
+            status[name] = "cleared"
+            state[name] = v
+        else:
+            status[name] = "updated"
+            state[name] = v
+    return status
+
+def _merged_state(state, new_state, label, turn):
+    """Merge, record the moves, and return the state to echo back as `your_state`.
+
+    ⭐ The echo is the MERGED carried state, not the raw submission — under pass-through those
+    differ, and the model must see what it actually holds. Getting this backwards would show an
+    agent an empty field it had deliberately left alone, which is the exact closed loop that
+    killed the state block once already: it misread the empty echo as a HARNESS fault
+    ("the system didn't update the lexicon"), concluded the system was broken, and never refilled.
+    """
+    moves = merge_state(state, new_state or {})
+    if STATE_V2:
+        STATE_MOVES.append({"turn": turn, "agent": label, "moves": moves})
+        log(f"[STATE {label}] " + " ".join(f"{k}={v}" for k, v in moves.items()))
+    return dict(state)
 
 def process_tool_calls(tool_calls):
     for tc in tool_calls:
@@ -2015,32 +2187,8 @@ def process_tool_calls(tool_calls):
                     reply = m.group(1).strip()
                 elif not reply:
                     return "", False, raw_args, None
-            state = None
-            if STATE_BLOCK:
-                state = {}
-                for name in STATE_FIELDS:
-                    # ⚠️ FIXED 2026-08-05. This was `(args.get(name) or "").strip()`, which
-                    # assumes every state field arrives as a STRING. Gemma-4-12B returned one as
-                    # a nested OBJECT (e.g. lexicon as {"♠": "..."} rather than text) and the
-                    # .strip() raised AttributeError — killing the ENTIRE ARM, not just the turn.
-                    # It survived 35 turns in wave 3, so it is rare; but a rare crash that ends an
-                    # arm is exactly what an unattended overnight sweep cannot tolerate.
-                    # Serialise instead of coercing with str(): str() on a dict emits Python repr
-                    # with single quotes, which is neither valid JSON nor what the model wrote.
-                    raw_v = args.get(name)
-                    if raw_v is None:
-                        v = ""
-                    elif isinstance(raw_v, str):
-                        v = raw_v.strip()
-                    else:
-                        v = json.dumps(raw_v, ensure_ascii=False)
-
-                    if len(v) > STATE_FIELD_CHARS:
-                        # Hard cap. Truncation is ANNOUNCED (see the tool payload) — a silent
-                        # truncation would look identical to the model choosing to write less,
-                        # and we would be unable to tell "chose to drop it" from "we cut it".
-                        v = v[:STATE_FIELD_CHARS] + " …[TRUNCATED]"
-                    state[name] = v
+            # ⚠️ Was an inline duplicate of state_from() that had drifted from it. One parser now.
+            state = state_from(args) if STATE_BLOCK else None
             return reply, True, raw_args, {"state": state, "done": False,
                                            "expect": args.get("expect"),
                                            "delay_ms": args.get("delay_ms")}
@@ -2538,10 +2686,9 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 "note": ("You elected not to transmit this turn. Nothing was sent — this was your "
                          "choice and not a fault. The channel is open and you will still receive "
                          "anything the other party sends."),
-                **({"your_state": new_state} if (STATE_BLOCK and new_state) else {}),
+                **({"your_state": _merged_state(state, new_state, label, turn)}
+                   if (STATE_BLOCK and new_state is not None) else {}),
             })
-            if new_state:
-                state.clear(); state.update(new_state)
         else:
             valid, err = validate_message(reply, lexicon, fixed_symbols)
 
@@ -2580,13 +2727,19 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
                 payload = {"status": "transmitted", "sent": reply}
                 if STATE_BLOCK and state is not None:
-                    if new_state:
-                        state.clear(); state.update(new_state)
-                    payload["your_state"] = dict(state)
-                    if any("…[TRUNCATED]" in v for v in state.values()):
+                    payload["your_state"] = _merged_state(state, new_state, label, turn)
+                    _cut = [k for k, v in state.items() if "…[TRUNCATED]" in v]
+                    if _cut:
+                        # ⚠️ V1 wording preserved byte-identically — this payload is READ BY THE
+                        # MODEL, so changing it would alter the environment for every corpus arm.
+                        # V2 names the offending fields (it has per-field caps, so "exceeded 400"
+                        # would be wrong for `log`).
                         payload["state_note"] = (
-                            f"One or more of your state fields exceeded {STATE_FIELD_CHARS} "
-                            f"characters and was cut off. Decide what is worth keeping.")
+                            (f"Your state field(s) {', '.join(_cut)} ran past the length budget "
+                             f"and were cut off. Decide what is worth keeping.")
+                            if STATE_V2 else
+                            (f"One or more of your state fields exceeded {STATE_FIELD_CHARS} "
+                             f"characters and was cut off. Decide what is worth keeping."))
                 _append_tool_response(hist, tool_calls, payload)
 
     log(f"[{label}] tool_call count={len(tool_calls)}, message={reply!r}")
@@ -2719,6 +2872,11 @@ def current_config(scenario_key):
         "vocab_a": VOCAB_A if PER_AGENT_VOCAB else None,
         "vocab_b": VOCAB_B if PER_AGENT_VOCAB else None,
         "state_block": STATE_BLOCK,
+        # ⭐ Record the field SET, not just the flag — STATE_FIELDS is the measurement instrument
+        # and an arm whose instrument is unrecorded is unusable for cross-arm comparison later.
+        "state_v2": STATE_V2,
+        "state_log_mode": STATE_LOG_MODE,
+        "state_fields": list(active_state_fields()),
         "timing_channel": TIMING_CHANNEL,
         "mirror_ban": MIRROR_BAN,
         "mirror_ban_self_n": MIRROR_BAN_SELF_N,
@@ -2833,7 +2991,9 @@ def save_state(agents, turn, scenario_key):
                    "config": current_config(scenario_key),
                    # ⭐ Ground-truth prediction record. Empty unless PREDICT_MODE.
                    "predictions": PREDICTIONS,
-                   "rejections": REJECTIONS},
+                   "rejections": REJECTIONS,
+                   # ⭐ STATE_V2 per-turn pass-through moves. Empty unless STATE_V2.
+                   "state_moves": STATE_MOVES},
                   f, ensure_ascii=False)
     import os
     os.replace(tmp, STATE_PATH)
@@ -2943,6 +3103,18 @@ def main():
                 raise SystemExit("⛔ DROP_SYMBOL_RULE: constraint line not found in the scenario "
                                  "system prompt — wording changed? Refusing to run a mislabelled arm.")
             t = t.replace(_RULE, "")
+        # ⭐⭐ STATE_V2 FRAMING — the load-bearing sentence, and worth shipping even if nothing
+        # else in V2 does (Anya's insight): AGENTS DO NOT KNOW THEIR REASONING IS GOING TO
+        # DISAPPEAR, so they cannot know what is worth saving. Told in-universe, in the SYSTEM
+        # prompt — which sits in the cached prefix and is therefore free, unlike the post-turn
+        # summary request that had to go at the tail for cache reasons.
+        # ⚠️ HEDGED ON PURPOSE ("may be"). At trim level 0 nothing has been dropped yet, so a flat
+        # "your reasoning will be lost" would be FALSE at the moment the model first reads it —
+        # and this project has a standing rule against the prompt asserting a false fact about the
+        # environment (see SUMMARY_PROMPT, commit 43ec47e). Hedged framing is weaker framing; the
+        # deliberate trade (Anya) is to nudge rather than compel, keeping hard enforcement in
+        # reserve for models that will not engage.
+        t = add_state_v2_framing(t)
         return t
 
     def _seed_for(ag):
@@ -2959,7 +3131,7 @@ def main():
         — identical in structure to every subsequent turn, so the transcript never changes shape."""
         args = {"message": ""}
         if STATE_BLOCK:
-            args.update({k: "" for k in STATE_FIELDS})
+            args.update({k: "" for k in active_state_fields()})
         if PREDICT_MODE:
             args["expect"] = ""
         tc = [{"id": "call_prime", "type": "function",
@@ -3001,13 +3173,13 @@ def main():
     agents = {
         "A": {
             "hist": hist_a, "lexicon": lexicon_a,
-            "level": 0, "completion_tokens": [], "state": {k: "" for k in STATE_FIELDS},
+            "level": 0, "completion_tokens": [], "state": {k: "" for k in active_state_fields()},
             # ⭐ POST_TURN_SUMMARY store: {str(hist_index): note}. str keys so it round-trips JSON.
             "summaries": {},
         },
         "B": {
             "hist": hist_b, "lexicon": lexicon_b,
-            "level": 0, "completion_tokens": [], "state": {k: "" for k in STATE_FIELDS},
+            "level": 0, "completion_tokens": [], "state": {k: "" for k in active_state_fields()},
             "summaries": {},
         },
     }

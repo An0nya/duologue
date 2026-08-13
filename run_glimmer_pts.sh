@@ -32,7 +32,12 @@ run_arm () {
   echo "=== $label   $(date '+%H:%M:%S')"
   echo "=================================================================="
   python3 run_or_arm.py "$MODEL" "$label" "${COMMON[@]}" "$@"
-  echo "=== $label finished  $(date '+%H:%M:%S')  exit=$?"
+  # ⚠️ FIXED 2026-08-12: this read `$?` AFTER the `date` command substitution in the same echo,
+  # so it reported the exit status of `date` — always 0. The runner logged `exit=0` for
+  # glimmer-pts-lazy, which had died on a hard context overflow at turn 27. THE RUNNER LOG LIED
+  # ABOUT ARM OUTCOMES. Capture the status on its own line, before anything else runs.
+  local rc=$?
+  echo "=== $label finished  $(date '+%H:%M:%S')  exit=$rc"
 }
 
 # ⚠️ ORDER IS DELIBERATE (Anya, 2026-08-12): eager first, control LAST, because the set may not

@@ -122,6 +122,19 @@ if "--timing-channel" in ARGV_FLAGS:
     D.TIMING_CHANNEL = True    # report partner reasoning length as round-trip latency
 if "--state-block" in ARGV_FLAGS:
     D.STATE_BLOCK = True       # required lexicon/confirmed/open/sent params on transmit
+if "--state-v2" in ARGV_FLAGS:
+    # ⭐ The state block absorbs the post-turn summary: two extra fields (ruled_out, next), the
+    # fields become OPTIONAL, and an omitted field passes through unchanged instead of erasing.
+    # Implies --state-block. See STATE_V2 in duologue_or.py for why this replaces
+    # --post-turn-summary rather than complementing it.
+    D.STATE_BLOCK = True
+    D.STATE_V2 = True
+if "--state-log" in ARGV_FLAGS:
+    # ⭐ The LOOSE variant of --state-v2: one free-text `log` slot instead of typed ruled_out/next.
+    # Single-variable comparison against --state-v2 — everything else is identical.
+    D.STATE_BLOCK = True
+    D.STATE_V2 = True
+    D.STATE_LOG_MODE = True
 if "--no-logprobs" in ARGV_FLAGS:
     D.USE_LOGPROBS = False
 if "--verbose-reject" in ARGV_FLAGS:
@@ -145,6 +158,13 @@ if "--summary-mode" in ARGV_FLAGS:
     D.SUMMARY_MODE = _sm
 if "--summary-lag" in ARGV_FLAGS:
     D.SUMMARY_LAG = int(ARGV_FLAGS["--summary-lag"])
+# ⚠️ L4 identity gate — placed AFTER both flags are read (an earlier position would test
+# POST_TURN_SUMMARY before it was assigned and never fire). These are the SAME JOB done twice:
+# running both costs two generations per turn to collect the note in two places, and makes the
+# arm's own question ("does the state block absorb the summary?") unanswerable.
+if D.STATE_V2 and D.POST_TURN_SUMMARY:
+    raise SystemExit("⛔ --state-v2/--state-log and --post-turn-summary are mutually exclusive: "
+                     "V2 exists to move the note INTO the state block. Pick one.")
 if "--split-reasoning" in ARGV_FLAGS:
     # ⭐ Store reasoning and content as separate history fields instead of one merged string.
     # ⚠️ OPT-IN PER MODEL — only enable on a model whose chat template actually reads

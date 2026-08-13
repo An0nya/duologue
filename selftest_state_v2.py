@@ -1,0 +1,165 @@
+"""L4 gate for STATE_V2 — the state block absorbing the post-turn summary (2026-08-12).
+
+Run: python3 selftest_state_v2.py            (exit 0 = pass, 1 = fail)
+
+WHAT IT GUARDS
+  identity — with STATE_V2 off, tool_schema(), state_from() and the system prompt must be
+             BYTE-IDENTICAL to the pre-change code, imported from git rather than reimplemented.
+             STATE_FIELDS is the measurement instrument; if this fails, ~80 recorded arms have
+             silently changed meaning.
+  effect   — with STATE_V2 on: the fields leave `required`, an OMITTED field passes through
+             instead of erasing, an EMPTY field still erases, and the echo the model reads is the
+             MERGED state rather than its raw submission.
+
+⚠️ The identity half is the load-bearing half. The effect half can be re-derived by reading a
+log; a silent corpus change cannot be noticed at all.
+
+⚠️ #17 DISCIPLINE: the effect assertions drive the REAL parser and the REAL merge function, not
+hand-made dicts of what they are assumed to return. The one thing still hand-built is the tool
+`args` payload — that stands in for the model, which is unavailable in a unit test. The
+end-to-end check that the model actually uses the feature is a live 5-turn arm, not this file.
+"""
+import json, os, subprocess, sys, types
+
+HERE       = os.path.dirname(os.path.abspath(__file__))
+PREV_REV   = "824ff16"   # last commit before STATE_V2
+sys.path.insert(0, HERE)
+import duologue_or as D
+
+FAILS = []
+def check(name, cond, detail=""):
+    print(f"  {'ok  ' if cond else 'FAIL'} {name}" + (f"  {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILS.append(name)
+
+
+def _load_prev_module():
+    src = subprocess.run(["git", "show", f"{PREV_REV}:duologue_or.py"],
+                         cwd=HERE, capture_output=True, text=True)
+    if src.returncode != 0:
+        return None
+    mod = types.ModuleType("duologue_or_prev")
+    exec(compile(src.stdout, f"<git:{PREV_REV}>", "exec"), mod.__dict__)
+    return mod
+
+
+# ── identity: STATE_V2 off must reproduce the pre-change harness exactly ──────
+print("\n[identity] STATE_V2 off vs git", PREV_REV)
+prev = _load_prev_module()
+if prev is None:
+    sys.exit(f"⛔ inconclusive: cannot `git show {PREV_REV}:duologue_or.py`")
+
+for flags in ({"STATE_BLOCK": True},
+              {"STATE_BLOCK": True, "LISTEN_MODE": True},
+              {"STATE_BLOCK": True, "PREDICT_MODE": True},
+              {"STATE_BLOCK": False}):
+    for mod in (D, prev):
+        mod.STATE_V2 = False
+        mod.STATE_LOG_MODE = False
+        for k in ("STATE_BLOCK", "LISTEN_MODE", "PREDICT_MODE", "DONE_OPT_OUT", "DELAY_CONTROL"):
+            setattr(mod, k, flags.get(k, False))
+    a = json.dumps(D.tool_schema(), sort_keys=True, ensure_ascii=False)
+    b = json.dumps(prev.tool_schema(), sort_keys=True, ensure_ascii=False)
+    check(f"tool_schema identical {flags}", a == b,
+          detail=f"\n    now : {a[:400]}\n    was : {b[:400]}")
+
+# state_from: the V1 contract is a COMPLETE dict (missing key -> "")
+D.STATE_BLOCK = prev.STATE_BLOCK = True
+D.STATE_V2 = False
+args_partial = {"message": "♠", "lexicon": "♠=hello"}
+now_v1, was_v1 = D.state_from(args_partial), prev.state_from(args_partial)
+check("state_from returns all 4 fields under V1", set(now_v1) == set(prev.STATE_FIELDS))
+check("state_from V1 values identical to pre-change", now_v1 == was_v1,
+      detail=f"\n    now: {now_v1}\n    was: {was_v1}")
+
+# ⚠️ The ONE deliberate V1 divergence: truncation is now ANNOUNCED on the LISTEN path too. The
+# two parsers had drifted (silent vs " …[TRUNCATED]"); the announcing behaviour won on both.
+long_args = {"lexicon": "x" * (D.STATE_FIELD_CHARS + 50)}
+check("V1 truncation now announced on both paths (known, intended divergence)",
+      D.state_from(long_args)["lexicon"].endswith("…[TRUNCATED]")
+      and not was_v1.get("lexicon", "").endswith("…[TRUNCATED]"))
+
+# ── effect: STATE_V2 on ──────────────────────────────────────────────────────
+print("\n[effect] STATE_V2 on")
+D.STATE_V2 = True
+D.STATE_BLOCK = True
+D.LISTEN_MODE = D.PREDICT_MODE = False
+
+fields = D.active_state_fields()
+check("V2 adds ruled_out and next", {"ruled_out", "next"} <= set(fields))
+check("V2 keeps all four V1 fields", set(D.STATE_FIELDS) <= set(fields))
+
+sch = D.tool_schema()
+req = sch["function"]["parameters"]["required"]
+check("state fields are NOT required under V2", not (set(fields) & set(req)), detail=str(req))
+check("message is still required", "message" in req)
+check("pass-through is explained in the tool description",
+      "keep your previous entry unchanged"
+      in sch["function"]["parameters"]["properties"]["lexicon"]["description"])
+
+# the parser must return a PARTIAL dict — absence is the signal
+parsed = D.state_from({"message": "♠", "lexicon": "♠=hello", "open": ""})
+check("omitted keys absent from parse (not present-and-empty)",
+      set(parsed) == {"lexicon", "open"}, detail=str(parsed))
+
+# the merge is where pass-through actually lives
+state = {k: "" for k in fields}
+state.update({"lexicon": "OLD-LEX", "confirmed": "OLD-CONF", "open": "OLD-OPEN"})
+moves = D.merge_state(state, {"lexicon": "NEW-LEX", "confirmed": "OLD-CONF", "open": ""})
+check("updated  → value replaced", moves["lexicon"] == "updated" and state["lexicon"] == "NEW-LEX")
+check("unchanged → identical resubmission is labelled, not counted as an update",
+      moves["confirmed"] == "unchanged" and state["confirmed"] == "OLD-CONF")
+check("cleared  → explicit empty still erases", moves["open"] == "cleared" and state["open"] == "")
+check("omitted  → PASSES THROUGH (this is the whole feature)",
+      moves["sent"] == "omitted" and moves["next"] == "omitted")
+check("omitted field keeps its prior value",
+      D.merge_state({"lexicon": "KEEP"}, {})["lexicon"] == "omitted")
+
+# ⭐ the closed-loop guard: the model must be echoed what it HOLDS, not what it just sent
+st = {k: "" for k in fields}
+st["lexicon"] = "CARRIED"
+D.STATE_MOVES.clear()
+echo = D._merged_state(st, {"confirmed": "fresh"}, "A", 7)
+check("echo is the MERGED state, not the raw submission",
+      echo.get("lexicon") == "CARRIED" and echo.get("confirmed") == "fresh", detail=str(echo))
+check("a move row is recorded for the turn",
+      len(D.STATE_MOVES) == 1 and D.STATE_MOVES[0]["turn"] == 7
+      and D.STATE_MOVES[0]["moves"]["lexicon"] == "omitted")
+
+# ── log variant ──────────────────────────────────────────────────────────────
+print("\n[effect] STATE_LOG_MODE")
+D.STATE_LOG_MODE = True
+lf = D.active_state_fields()
+check("log variant has one free slot, not ruled_out/next",
+      "log" in lf and not ({"ruled_out", "next"} & set(lf)), detail=str(list(lf)))
+check("log field gets a bigger budget than the typed ones",
+      D.field_cap("log") > D.field_cap("lexicon"),
+      detail=f"log={D.field_cap('log')} lexicon={D.field_cap('lexicon')}")
+over = D.state_from({"log": "y" * (D.field_cap("log") + 10)})["log"]
+check("log truncation is announced", over.endswith("…[TRUNCATED]"))
+check("log truncates at ITS cap, not the flat one",
+      len(over) > D.STATE_FIELD_CHARS + 100)
+
+# ── framing sentence ─────────────────────────────────────────────────────────
+print("\n[effect] system prompt framing")
+D.STATE_LOG_MODE = False
+BASE = "SCENARIO TEXT."
+D.STATE_V2 = False
+check("framing ABSENT when V2 is off (corpus prompts untouched)",
+      D.add_state_v2_framing(BASE) == BASE)
+D.STATE_V2 = True
+framed = D.add_state_v2_framing(BASE)
+check("framing present when V2 is on", framed.startswith(BASE) and len(framed) > len(BASE))
+# ⛔ STANDING RULE (commit 43ec47e): the prompt must never assert a false fact about the
+# environment. At trim level 0 nothing has been dropped yet, so "your reasoning IS lost" would be
+# false at the moment the model first reads it. The hedge is what keeps this honest.
+check("framing is HEDGED, not a false assertion",
+      "may not" in framed and "may be compressed or lost" in framed
+      and "will be lost" not in framed and "has been lost" not in framed)
+check("framing teaches the pass-through move",
+      "leave a field out" in framed)
+
+D.STATE_V2 = False
+D.STATE_LOG_MODE = False
+print("\n" + ("⛔ FAIL: " + ", ".join(FAILS) if FAILS else "GATE PASS"))
+sys.exit(1 if FAILS else 0)
