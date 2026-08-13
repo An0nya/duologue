@@ -762,11 +762,25 @@ TOOL_SCHEMA = {
 # Not invented: this is what nemotron did SPONTANEOUSLY at turn 98 (§28), in the one run with
 # good hypothesis discipline. We are making the behaviour that correlated with success into
 # the default rather than an accident.
-STATE_BLOCK = False
-STATE_FIELD_CHARS = 400   # HARD cap per field. Anya's call 2026-08-03: a soft limit in the
-                          # prompt gets ignored and we would measure nothing. The cap is what
-                          # forces the real decision each turn — *what is worth carrying?* —
-                          # which is precisely the faculty the corpus says is missing.
+# ⭐ DEFAULT FLIPPED False → True (2026-08-13, Anya: "a bare run should have the state block,
+# state block is a net positive and a good default"). Same principle as the scenario and
+# tool-desc defaults: forgetting should land on the good config. STATE_V2 below defaults on
+# with it, so a bare run gets definitions/confirmed/open/ruled_out with pass-through.
+STATE_BLOCK = True
+STATE_FIELD_CHARS = 400   # V1 cap, FROZEN. Anya's call 2026-08-03: a soft limit in the prompt
+                          # gets ignored and we would measure nothing. The cap is what forces the
+                          # real decision each turn — *what is worth carrying?* — which is
+                          # precisely the faculty the corpus says is missing.
+# ⭐⭐ V2 SPLITS THE STATED BUDGET FROM THE REAL ONE (Anya, 2026-08-13). The description says 800;
+# truncation does not bite until 1000. Same "invisible bumpers" principle as the transmission
+# validator: the number GUIDES, the cap only catches a runaway.
+# ⚠️ Evidence the stated number does real work even when it never binds: across every v4 arm the
+# largest field written under a 400 budget was 345 chars (86%), and NOTHING was ever truncated —
+# but the same model given a 4000 hard cap and no stated number wrote 518 in the same field. The
+# budget was anchoring output size, not clipping it. So raising it is a behavioural change, not
+# just headroom, and the two numbers should move independently.
+STATE_FIELD_CHARS_STATED = 800
+STATE_FIELD_CHARS_HARD   = 1000
 STATE_FIELDS = {
     # ⚠️ This dict IS the measurement instrument. Whatever is in a slot becomes countable;
     # whatever is not stays invisible. Changing it mid-programme breaks comparability.
@@ -794,7 +808,7 @@ STATE_FIELDS = {
 # ⚠️ STATE_FIELDS is versioned rather than edited, because its own warning above is right: the
 # dict is the instrument. V2 is opt-in via --state-v2, so every arm in the corpus replays against
 # the four-field instrument byte-identically.
-STATE_V2 = False
+STATE_V2 = True    # ⚠️ ON BY DEFAULT since 2026-08-13; --v3 pins it back off (see run_or_arm.py)
 # ⚠️ REVISED after the first two 5-turn smoke arms (glimmer-sv2-smoke, glimmer-svlog-smoke).
 # Built explicitly rather than spread from STATE_FIELDS, because V2 now DROPS one of the four.
 # Each change is a reading of what the model actually wrote — see the notes on each field.
@@ -934,14 +948,30 @@ def add_state_v2_framing(t):
 # notes ran a MEDIAN of 574 chars — the flat 400 would have cut the majority of them mid-sentence
 # and we would have measured the truncation, not the model. Typed fields keep 400: they are
 # single-topic and Glimmer holds a stated budget well.
-STATE_FIELD_CHARS_BY_NAME = {"log": 800, "notes": 4000}
+# ⚠️ (stated, hard) pairs — the number the model is TOLD, and the number that truncates.
+# ⚠️ `log` was 800 when the typed fields were 400. Once typed fields moved to 800/1000 that
+# left the FREE-TEXT slot with a SMALLER budget than the structured ones it replaces, which
+# is backwards — it absorbs what would otherwise be several fields. Caught by the gate.
+STATE_FIELD_CHARS_BY_NAME = {"log": (1600, 2000), "notes": (4000, 5000)}
+
+def field_stated_cap(name):
+    """The number the MODEL IS TOLD. Distinct from what actually truncates."""
+    if STATE_NO_STATED_CAP:
+        return None
+    if name in STATE_FIELD_CHARS_BY_NAME:
+        return STATE_FIELD_CHARS_BY_NAME[name][0]
+    return STATE_FIELD_CHARS_STATED if STATE_V2 else STATE_FIELD_CHARS
+
 def field_cap(name):
+    """The cap that actually TRUNCATES. Deliberately above the stated one under V2."""
     # ⚠️ Under STATE_NO_STATED_CAP the cap is not gone, only UNANNOUNCED — the backstop still
     # fires (and still announces itself when it does). Removing the limit entirely would let a
     # runaway field eat the context the state block exists to protect.
     if STATE_NO_STATED_CAP:
         return STATE_HARD_CAP_CHARS
-    return STATE_FIELD_CHARS_BY_NAME.get(name, STATE_FIELD_CHARS)
+    if name in STATE_FIELD_CHARS_BY_NAME:
+        return STATE_FIELD_CHARS_BY_NAME[name][1]
+    return STATE_FIELD_CHARS_HARD if STATE_V2 else STATE_FIELD_CHARS
 
 def active_state_fields():
     """The state field set in force. ⚠️ Never iterate STATE_FIELDS directly — a site that does
@@ -1030,7 +1060,7 @@ def tool_schema():
                                 f"field — it is not appended to. Leave the field out entirely to "
                                 f"keep your previous entry unchanged; send it empty to erase it."
                                 + ("" if STATE_NO_STATED_CAP
-                                   else f" Around {field_cap(name)} characters.")),
+                                   else f" Around {field_stated_cap(name)} characters.")),
             }
         else:
             props[name] = {"type": "string",

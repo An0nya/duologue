@@ -272,6 +272,11 @@ if "--v3" in ARGV_FLAGS:
         D.ACTIVE_SCENARIO = "18"
     if "--tool-desc" not in ARGV_FLAGS:
         D.TOOL_DESC_MODE = "control"
+    # ⚠️⚠️ PIN STATE_V2 OFF. It became a module DEFAULT on 2026-08-13, so without this line --v3
+    # would silently inherit the V2 field set (definitions/confirmed/open/ruled_out) and stop
+    # reproducing the recorded corpus — which is the one job --v3 has.
+    if "--state-v2" not in ARGV_FLAGS and "--state-log" not in ARGV_FLAGS:
+        D.STATE_V2 = False
 if "--listen-prime" in ARGV_FLAGS:
     # Opens each history with a synthetic LISTEN (empty message = transmits nothing) instead of a
     # user message, so the transcript never changes shape. Implies --listen.

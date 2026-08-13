@@ -181,8 +181,17 @@ lf = D.active_state_fields()
 check("log variant has one free slot, not ruled_out/next",
       "log" in lf and not ({"ruled_out", "next"} & set(lf)), detail=str(list(lf)))
 check("log field gets a bigger budget than the typed ones",
-      D.field_cap("log") > D.field_cap("confirmed"),
-      detail=f"log={D.field_cap('log')} confirmed={D.field_cap('confirmed')}")
+      D.field_cap("log") > D.field_cap("confirmed")
+      and D.field_stated_cap("log") > D.field_stated_cap("confirmed"),
+      detail=f"log={D.field_cap('log')}/{D.field_stated_cap('log')} "
+             f"confirmed={D.field_cap('confirmed')}/{D.field_stated_cap('confirmed')}")
+# ⭐ The STATED budget must sit BELOW the one that truncates — invisible bumpers.
+check("stated budget is below the hard cap under V2",
+      D.field_stated_cap("confirmed") < D.field_cap("confirmed"),
+      detail=f"stated={D.field_stated_cap('confirmed')} hard={D.field_cap('confirmed')}")
+check("the description quotes the STATED number, not the hard one",
+      f"Around {D.field_stated_cap('confirmed')} characters"
+      in D.tool_schema()["function"]["parameters"]["properties"]["confirmed"]["description"])
 over = D.state_from({"log": "y" * (D.field_cap("log") + 10)})["log"]
 check("log truncation is announced", over.endswith("…[TRUNCATED]"))
 check("log truncates at ITS cap, not the flat one",
