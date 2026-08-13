@@ -240,5 +240,44 @@ check("label uses no markup a template could strip",
       "<" not in D.REASONING_LABEL_OPEN and ">" not in D.REASONING_LABEL_OPEN)
 D.LABEL_REASONING = False
 
+# ── STATE_DIFF_HISTORY ───────────────────────────────────────────────────────
+print("\n[effect] STATE_DIFF_HISTORY")
+import json as _json
+def _tc(**kw):
+    return [{"id":"c","type":"function","function":{"name":"transmit",
+             "arguments":_json.dumps(kw, ensure_ascii=False)}}]
+_h = [{"role":"system","content":"S"}]
+for _v in ("A","A","B"):        # confirmed changes, then repeats, then changes
+    _h += [{"role":"assistant","content":"reasoning "*80,"tool_calls":_tc(message="x", confirmed=_v)},
+           {"role":"tool","tool_call_id":"c","content":'{"status":"transmitted","sent":"x"}'}]
+_h += [{"role":"assistant","content":"r","tool_calls":_tc(message="x", confirmed="B")},
+       {"role":"tool","tool_call_id":"c","content":'{"status":"transmitted","sent":"x"}'}]
+D.STATE_V2 = True; D.STATE_BLOCK = True
+def _fields(msgs):
+    out=[]
+    for m in msgs:
+        if m.get("role")=="assistant" and m.get("tool_calls"):
+            a=_json.loads(m["tool_calls"][0]["function"]["arguments"])
+            out.append("confirmed" in a)
+    return out
+D.STATE_DIFF_HISTORY = False
+_off = _fields(D.build_send_history(_h, level=7, completion_tokens=[400]*4))
+D.STATE_DIFF_HISTORY = True
+_on  = _fields(D.build_send_history(_h, level=7, completion_tokens=[400]*4))
+check("diff off drops state from trimmed turns (old behaviour)", _off.count(True) < _on.count(True),
+      detail=f"off={_off} on={_on}")
+check("diff on keeps the turn that CHANGED the field", _on[0] is True, detail=str(_on))
+check("diff on drops the turn that merely RESTATED it", _on[1] is False, detail=str(_on))
+check("diff on keeps the later CHANGE", _on[2] is True, detail=str(_on))
+# ⚠️ The two-phase walk: comparing and updating in one pass made every field equal to itself and
+# the diff kept NOTHING — silent deletion rather than compression.
+check("diff keeps something at all (guards the one-pass bug)", any(_on))
+D.STATE_V2 = True
+check("elision is disclosed in the SYSTEM prompt, not at the elision site",
+      D.STATE_DIFF_FRAMING in D.add_state_v2_framing("X"))
+D.STATE_DIFF_HISTORY = False
+check("framing sentence absent when the feature is off",
+      D.STATE_DIFF_FRAMING not in D.add_state_v2_framing("X"))
+
 print("\n" + ("⛔ FAIL: " + ", ".join(FAILS) if FAILS else "GATE PASS"))
 sys.exit(1 if FAILS else 0)

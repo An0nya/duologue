@@ -931,6 +931,29 @@ STATE_FIELDS_OPEN = {
 STATE_NO_STATED_CAP = False
 STATE_HARD_CAP_CHARS = 4000        # ~1000 tokens at the project's 4 chars/token convention
 
+# ⭐⭐ STATE_DIFF_HISTORY (2026-08-13) — keep the state block over the reasoning, which is what we
+# agreed and what the code did NOT do. The arg-stripper keyed off `keep_full`, the SAME window that
+# governs reasoning trimming, so state died on exactly the same schedule instead of outliving it.
+# Measured on a real v4 arm: past turns still carrying state args went 16 → 10 → 1 across levels
+# 0 → 3 → 7, while the `your_state` echo is a single snapshot at every level. So the state block
+# is a cohesive history while untrimmed and a lone snapshot under compression — the accumulation
+# vanishes exactly when it becomes the only memory left.
+# ⭐ The fix uses the REPLACE semantics: a historical block identical to a later one carries no
+# information, so only CHANGED fields are informative. Computed by walking the history in order —
+# deliberately NOT from STATE_MOVES, because build_send_history receives only `hist` and has no
+# idea which agent or turn it is rendering. Pass-through omissions fall out as "unchanged" free.
+# ⚠️⚠️ THE AGENT IS BLIND TO OUR COMPRESSION (Anya). Elision must be announced, and announced
+# BEFORE the model reads the elided turns — a note attached to the newest state echo arrives at
+# the END of the context, so the model would read a history full of missing fields, conclude the
+# harness had eaten its notes, and only then be told why. That is the documented closed loop that
+# killed the state block once already ("the system didn't update the lexicon"). So the disclosure
+# lives in the SYSTEM prompt: read first, cached prefix, free after turn one.
+STATE_DIFF_HISTORY = False
+STATE_DIFF_FRAMING = (
+    " Older turns in this record show only the fields you changed on that turn; fields you left "
+    "as they were are not repeated. Your notes are intact — the current version of every field is "
+    "shown in full on your most recent turn.")
+
 STATE_V2_FRAMING = (
     "\n\nA note on your own record-keeping. Your working notes travel with you from turn to turn; "
     "your private reasoning may not. As this exchange runs long, your earlier thinking may be "
@@ -942,7 +965,9 @@ STATE_V2_FRAMING = (
 def add_state_v2_framing(t):
     """Append the STATE_V2 framing to a system prompt. Module-level so the gate can call it —
     _sys_for is a closure and cannot be tested from outside the run."""
-    return t + STATE_V2_FRAMING if STATE_V2 else t
+    if not STATE_V2:
+        return t
+    return t + STATE_V2_FRAMING + (STATE_DIFF_FRAMING if STATE_DIFF_HISTORY else "")
 
 # ⚠️ Per-field cap override. `log` absorbs what used to be a whole station-log note, and rev-3
 # notes ran a MEDIAN of 574 chars — the flat 400 would have cut the majority of them mid-sentence
@@ -2135,7 +2160,32 @@ def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
     last_tool = max((i for i, m in enumerate(hist) if m.get("role") == "tool"), default=-1)
 
     result = []
+    # ⚠️ Updated on EVERY assistant turn with a state block, including kept-verbatim ones —
+    # otherwise a field restated right after a verbatim turn would look "changed" and be kept twice.
+    _seen_state = {}
+    _changed_at = {}      # hist index -> set of state fields this turn actually CHANGED
+    for _i, _e in enumerate(hist):
+        if not (STATE_DIFF_HISTORY and _e.get("role") == "assistant" and _e.get("tool_calls")):
+            continue
+        _ch = set()
+        for _tc in _e["tool_calls"]:
+            try:
+                _a = json.loads(_tc["function"].get("arguments") or "{}")
+            except (json.JSONDecodeError, ValueError):
+                continue
+            for _k in active_state_fields():
+                # ⚠️ Compare BEFORE updating. An earlier version updated _seen_state in the same
+                # pass that read it, so every field compared equal to itself and the diff kept
+                # NOTHING — the state history would have been silently deleted rather than
+                # compressed. Two-phase: diff the whole history first, render second.
+                if _k in _a:
+                    if _a[_k] != _seen_state.get(_k):
+                        _ch.add(_k)
+                    _seen_state[_k] = _a[_k]
+        _changed_at[_i] = _ch
+
     for i, entry in enumerate(hist):
+
         if STATE_BLOCK and entry.get("role") == "tool" and i != last_tool:
             try:
                 payload = json.loads(entry["content"])
@@ -2190,6 +2240,13 @@ def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
                 except (json.JSONDecodeError, ValueError):
                     slim.append(tc); continue
                 keep = {k: a[k] for k in ("message",) if k in a}
+                # ⭐ STATE_DIFF_HISTORY: keep the fields this turn CHANGED, drop the ones it
+                # merely restated. The dropped ones are recoverable from the newest `your_state`
+                # echo by construction, so nothing is lost — only the repetition.
+                if STATE_DIFF_HISTORY:
+                    for _k in _changed_at.get(i, ()):
+                        if _k in a:
+                            keep[_k] = a[_k]
                 slim.append({**tc, "function": {**tc["function"],
                              "arguments": json.dumps(keep, ensure_ascii=False)}})
             entry = {**entry, "tool_calls": slim}
@@ -3191,6 +3248,7 @@ def current_config(scenario_key):
         # ⭐ Changes what the model READS BACK as its own history — contaminating, asserted below.
         "split_reasoning": SPLIT_REASONING,
         "label_reasoning": LABEL_REASONING,
+        "state_diff_history": STATE_DIFF_HISTORY,
         # ⭐ Changes the CONTENT of the rejection the model reads — contaminating, asserted below.
         "verbose_reject": VERBOSE_REJECT,
         # ⭐ POST_TURN_SUMMARY arm identity. All three modes change what the model re-reads.
@@ -3293,6 +3351,16 @@ def load_state(path):
     with open(path) as f:
         d = json.load(f)
     log(f"[RESUME] {path} — turn {d['turn']}, model {d.get('model')}, saved {d.get('saved_at')}")
+    # ⚠️ FIXED 2026-08-13: these three were WRITE-ONLY — saved on every checkpoint and silently
+    # discarded on resume, so a resumed arm's analysis started from the resume point and looked
+    # like an arm that had never rejected anything or moved a state field. Restore in place so the
+    # module-level lists the rest of the code appends to are the ones that carry the history.
+    for _dst, _key in ((PREDICTIONS, "predictions"), (REJECTIONS, "rejections"),
+                       (STATE_MOVES, "state_moves")):
+        _src = d.get(_key) or []
+        if _src:
+            _dst[:] = _src
+            log(f"[RESUME] restored {len(_src)} {_key} rows")
     return d["agents"], d["turn"], d.get("scenario"), d.get("config")
 
 

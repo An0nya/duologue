@@ -204,6 +204,13 @@ if "--summary-lag" in ARGV_FLAGS:
 if D.STATE_V2 and D.POST_TURN_SUMMARY:
     raise SystemExit("⛔ --state-v2/--state-log and --post-turn-summary are mutually exclusive: "
                      "V2 exists to move the note INTO the state block. Pick one.")
+if "--state-diff-history" in ARGV_FLAGS:
+    # ⭐ Keep the state block over the reasoning under compression: past turns retain the fields
+    # they CHANGED instead of losing all state on the same schedule as reasoning. Measured at
+    # level 7: 10-30x more state retained for 16-36% more context.
+    # ⚠️ Requires --state-v2 (the diff walks active_state_fields()). Announced to the model in the
+    # SYSTEM prompt, not at the elision site — see STATE_DIFF_FRAMING for why the ordering matters.
+    D.STATE_DIFF_HISTORY = True
 if "--label-reasoning" in ARGV_FLAGS:
     # ⭐ Mark reasoning inside `content` so the model can tell its own thinking from its speech,
     # without the drop risk that --split-reasoning carries on unverified templates.
