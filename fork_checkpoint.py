@@ -19,10 +19,21 @@ matched no-flag fork cannot separate "the code broke it" from "a different sampl
 flag-off behaviour with the identity gate in selftest_state_v2.py; use forks for smoke-reading
 ("does the model use it, does it read sensibly, did anything break"), not for measurement.
 
-⭐ `level` is reset to 0 by design. The trim level is a ratchet driven by measured context
-fullness, so re-deriving it is both unnecessary and less trustworthy than letting the ladder
-re-climb from the actual rendered size — which it does within a few turns, since the kept history
-is the same bytes it was before. Forcing a level would be asserting a number we did not measure.
+⚠️⚠️ `level` DEFAULTS TO 0 AND THAT CAN OVERFLOW THE CONTEXT IMMEDIATELY. The first fork of
+`glimmer-diff-smoke` died this way: agent B's 8 kept turns render to 12,578 tokens at level 0
+against a 12,000-token target (n_ctx 16000 x TARGET_FULLNESS 0.75), so B was over budget before
+generating a token and emitted empty tool calls. The ladder cannot rescue it — it only steps AFTER
+a turn reports its fullness, which is one turn too late.
+⛔ DO NOT copy the level from the source arm's log either. Levels are a RATCHET reached under
+whatever n_ctx was in force at the time; glimmer's B was at level 3 here, but that was earned at
+n_ctx 7000 and level 3 is IDENTICAL to level 0 for an 8-turn history (the early rungs keep 20/15/10
+turns full, and there are only 8). It would have overflowed exactly the same way.
+⭐ MEASURE INSTEAD — exactly, with the server's own tokenizer, no char-per-token guessing:
+    for lvl in range(9):
+        h = D.build_send_history(hist, level=lvl, completion_tokens=ct, summaries={})
+        POST h to llama-server /apply-template -> take "prompt" -> POST to /tokenize -> len(tokens)
+    pick the lowest level whose count is comfortably under TARGET_FULLNESS * n_ctx
+Neither endpoint runs inference, so this is cheap and safe against a busy server.
 """
 import json, sys, copy
 
@@ -33,10 +44,13 @@ if len(ARGS) < 2 or "--at-turn" not in ARGS:
 SRC, NAME = ARGS[0], ARGS[1]
 AT = int(ARGS[ARGS.index("--at-turn") + 1])
 SETS = {}
+LEVELS = {}
 for i, a in enumerate(ARGS):
     if a == "--set":
         k, _, v = ARGS[i + 1].partition("=")
         SETS[k] = {"true": True, "false": False}.get(v.lower(), v)
+    elif a in ("--level-a", "--level-b"):
+        LEVELS[a[-1].upper()] = int(ARGS[i + 1])
 
 d = json.load(open(SRC))
 FIELDS = d.get("config", {}).get("state_fields") or []
@@ -54,7 +68,8 @@ for lab, ag in out["agents"].items():
     old_pairs = len(ag["hist"]) // 2
     ag["hist"] = ag["hist"][:1 + 2 * keep]
     ag["completion_tokens"] = ag["completion_tokens"][:keep]
-    ag["level"] = 0
+    # ⚠️ 0 is a floor, not a safe default — see the overflow note in the module docstring.
+    ag["level"] = LEVELS.get(lab, 0)
 
     # ⭐ Replay the merge rather than trusting the saved `state`: the saved dict is the state at the
     # END of the run, and under pass-through it can contain values written long after the fork.
@@ -85,7 +100,10 @@ with open(dst, "w") as f:
 print(f"forked {SRC}\n    -> {dst}   at turn {AT}  (next actor: "
       f"{'A' if AT % 2 == 0 else 'B'})")
 for lab, old, keep, sizes in report:
-    print(f"  {lab}: {old} -> {keep} turns kept, level reset to 0, state {sizes}")
+    lv = LEVELS.get(lab, 0)
+    print(f"  {lab}: {old} -> {keep} turns kept, level={lv}"
+          f"{' (DEFAULT 0 — verify it fits, see docstring)' if lab not in LEVELS else ''}, "
+          f"state {sizes}")
 if SETS:
     print(f"  config overrides written: {SETS}")
 print(f"  state_moves: {len(d.get('state_moves') or [])} -> {len(out['state_moves'])} rows")
