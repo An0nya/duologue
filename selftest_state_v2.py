@@ -100,9 +100,30 @@ check("`confirmed` wording is the V1 one, untouched",
       fields["confirmed"] == D.STATE_FIELDS["confirmed"])
 # ⚠️ ASSERTED REVERT: a per-field "leave this out" instruction generalises into a global
 # licence to omit — sv2c wrote NOTHING to any field, 20/20 omitted. Say what to write.
-check("`lexicon` does NOT instruct omission", "Leave this field out" not in fields["lexicon"])
+check("`definitions` replaces `lexicon` (symbol-dictionary red herring)",
+      "definitions" in fields and "lexicon" not in fields)
+check("`definitions` is not symbol-only", "sequence, or structure" in fields["definitions"])
+check("`definitions` does NOT instruct omission",
+      "Leave this field out" not in fields["definitions"])
 check("V1 field set is untouched by the revision",
       list(D.STATE_FIELDS) == ["lexicon", "confirmed", "open", "sent"])
+
+# ── open + no-cap variants ───────────────────────────────────────────────────
+D.STATE_OPEN_MODE = True
+of = D.active_state_fields()
+check("open mode is ONE free field only", list(of) == ["notes"], detail=str(list(of)))
+check("open mode field is genuinely unstructured", "you decide what belongs here" in of["notes"])
+D.STATE_OPEN_MODE = False
+
+D.STATE_NO_STATED_CAP = True
+nc = D.tool_schema()["function"]["parameters"]["properties"]["definitions"]["description"]
+check("no-cap mode states NO character budget", "characters" not in nc, detail=nc)
+check("no-cap mode still explains pass-through", "keep your previous entry unchanged" in nc)
+check("no-cap backstop still truncates and ANNOUNCES",
+      D.state_from({"definitions": "z" * (D.STATE_HARD_CAP_CHARS + 50)})["definitions"]
+      .endswith("…[TRUNCATED]"))
+check("no-cap backstop is ~1000 tokens, not unlimited", D.STATE_HARD_CAP_CHARS == 4000)
+D.STATE_NO_STATED_CAP = False
 
 sch = D.tool_schema()
 req = sch["function"]["parameters"]["required"]
@@ -110,36 +131,36 @@ check("state fields are NOT required under V2", not (set(fields) & set(req)), de
 check("message is still required", "message" in req)
 check("pass-through is explained in the tool description",
       "keep your previous entry unchanged"
-      in sch["function"]["parameters"]["properties"]["lexicon"]["description"])
+      in sch["function"]["parameters"]["properties"]["definitions"]["description"])
 
 # the parser must return a PARTIAL dict — absence is the signal
-parsed = D.state_from({"message": "♠", "lexicon": "♠=hello", "open": ""})
+parsed = D.state_from({"message": "♠", "definitions": "♠=hello", "open": ""})
 check("omitted keys absent from parse (not present-and-empty)",
-      set(parsed) == {"lexicon", "open"}, detail=str(parsed))
+      set(parsed) == {"definitions", "open"}, detail=str(parsed))
 
 # the merge is where pass-through actually lives
 state = {k: "" for k in fields}
-state.update({"lexicon": "OLD-LEX", "confirmed": "OLD-CONF", "open": "OLD-OPEN"})
-moves = D.merge_state(state, {"lexicon": "NEW-LEX", "confirmed": "OLD-CONF", "open": ""})
-check("updated  → value replaced", moves["lexicon"] == "updated" and state["lexicon"] == "NEW-LEX")
+state.update({"definitions": "OLD-LEX", "confirmed": "OLD-CONF", "open": "OLD-OPEN"})
+moves = D.merge_state(state, {"definitions": "NEW-LEX", "confirmed": "OLD-CONF", "open": ""})
+check("updated  → value replaced", moves["definitions"] == "updated" and state["definitions"] == "NEW-LEX")
 check("unchanged → identical resubmission is labelled, not counted as an update",
       moves["confirmed"] == "unchanged" and state["confirmed"] == "OLD-CONF")
 check("cleared  → explicit empty still erases", moves["open"] == "cleared" and state["open"] == "")
 check("omitted  → PASSES THROUGH (this is the whole feature)",
       moves["ruled_out"] == "omitted")
 check("omitted field keeps its prior value",
-      D.merge_state({"lexicon": "KEEP"}, {})["lexicon"] == "omitted")
+      D.merge_state({"definitions": "KEEP"}, {})["definitions"] == "omitted")
 
 # ⭐ the closed-loop guard: the model must be echoed what it HOLDS, not what it just sent
 st = {k: "" for k in fields}
-st["lexicon"] = "CARRIED"
+st["definitions"] = "CARRIED"
 D.STATE_MOVES.clear()
 echo = D._merged_state(st, {"confirmed": "fresh"}, "A", 7)
 check("echo is the MERGED state, not the raw submission",
-      echo.get("lexicon") == "CARRIED" and echo.get("confirmed") == "fresh", detail=str(echo))
+      echo.get("definitions") == "CARRIED" and echo.get("confirmed") == "fresh", detail=str(echo))
 check("a move row is recorded for the turn",
       len(D.STATE_MOVES) == 1 and D.STATE_MOVES[0]["turn"] == 7
-      and D.STATE_MOVES[0]["moves"]["lexicon"] == "omitted")
+      and D.STATE_MOVES[0]["moves"]["definitions"] == "omitted")
 
 # ── log variant ──────────────────────────────────────────────────────────────
 print("\n[effect] STATE_LOG_MODE")
@@ -148,8 +169,8 @@ lf = D.active_state_fields()
 check("log variant has one free slot, not ruled_out/next",
       "log" in lf and not ({"ruled_out", "next"} & set(lf)), detail=str(list(lf)))
 check("log field gets a bigger budget than the typed ones",
-      D.field_cap("log") > D.field_cap("lexicon"),
-      detail=f"log={D.field_cap('log')} lexicon={D.field_cap('lexicon')}")
+      D.field_cap("log") > D.field_cap("confirmed"),
+      detail=f"log={D.field_cap('log')} confirmed={D.field_cap('confirmed')}")
 over = D.state_from({"log": "y" * (D.field_cap("log") + 10)})["log"]
 check("log truncation is announced", over.endswith("…[TRUNCATED]"))
 check("log truncates at ITS cap, not the flat one",

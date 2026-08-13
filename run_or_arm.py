@@ -129,6 +129,17 @@ if "--state-v2" in ARGV_FLAGS:
     # --post-turn-summary rather than complementing it.
     D.STATE_BLOCK = True
     D.STATE_V2 = True
+if "--state-open" in ARGV_FLAGS:
+    # ⭐ The FULLY open state block: one free `notes` field, no typed fields at all. This is the
+    # arm --state-log was mistaken for and never actually was (that one kept the typed fields and
+    # ADDED a free slot, which came out redundant).
+    D.STATE_BLOCK = True
+    D.STATE_V2 = True
+    D.STATE_OPEN_MODE = True
+if "--state-no-cap" in ARGV_FLAGS:
+    # ⭐ Drop the stated character budget from the field descriptions. The hard backstop
+    # (STATE_HARD_CAP_CHARS, ~1000 tokens) still applies and still announces itself if it fires.
+    D.STATE_NO_STATED_CAP = True
 if "--state-log" in ARGV_FLAGS:
     # ⭐ The LOOSE variant of --state-v2: one free-text `log` slot instead of typed ruled_out/next.
     # Single-variable comparison against --state-v2 — everything else is identical.

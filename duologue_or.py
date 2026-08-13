@@ -775,7 +775,18 @@ STATE_FIELDS_V2 = {
     # ⭐ The general lesson, which is bigger than this field: under an optional schema, a
     # per-field instruction to omit is read as a GLOBAL permission to omit. Say what to write,
     # not what to leave out.
-    "lexicon":   "What each symbol means to you.",
+    # ⭐⭐ RENAMED `lexicon` → `definitions` and widened (Anya's call, 2026-08-12).
+    # ⚠️⚠️ THE RED HERRING: "what each SYMBOL means" presupposes a symbol→word dictionary, and
+    # that is not how this game is won. 8 symbols mapped 1:1 to 8 meanings is a vocabulary of
+    # eight words and throws away every combinatorial degree of freedom; the real structure is
+    # quantity, position and repetition. The agents kept groping toward it unaided — sv2b's
+    # reasoning built "M2=[S1..S8]→S1×8, M4=[S1]→S2×8, maybe they chose the NUMBER of symbols?"
+    # — while the field next to it asked a question with no good answer. `lexicon` was empty or
+    # filler in all five arms because the model correctly had nothing to put there.
+    # ⚠️ Deliberately NOT prescriptive about encoding: naming quantity/position outright would be
+    # handing the model the answer, which contaminates the thing we are trying to observe.
+    "definitions": ("Your working definitions — what any symbol, sequence, or structure means to "
+                    "you."),
     # ⭐ THE BEST FIELD, unchanged. In both smoke arms it came back accurate, self-counting
     # ("1/1", "Observed 2 instances"), and every claim in it verified TRUE against the
     # transmission table. Do not touch this wording without a reason.
@@ -825,6 +836,29 @@ STATE_FIELDS_LOG = {
             "you have ruled out, what you intend to try next."),
 }
 
+# ⭐ STATE_OPEN_MODE — the FULLY open state block: ONE free field, nothing else.
+# ⚠️ This is the arm that has never actually been run. `--state-log` was NOT this: it was the
+# typed fields PLUS a free slot, so its `log` came out redundant (79–87 chars restating its
+# neighbours). A free slot INSTEAD OF typed fields is a different question and is still open.
+# ⚠️ The known risk is the one the typed fields exist to avoid: "abandoned a confirmed result"
+# stops being a line that vanished between turn N and N+1 and goes back to being prose someone
+# has to read. Countability is what we would be trading away.
+STATE_OPEN_MODE = False
+STATE_FIELDS_OPEN = {
+    "notes": ("Your working notes. Whatever you need to carry forward to keep making progress — "
+              "you decide what belongs here."),
+}
+
+# ⭐ STATE_NO_STATED_CAP — drop the "Around N characters" clause from the field descriptions.
+# ⚠️ The cap still EXISTS as a backstop (STATE_HARD_CAP_CHARS); it is simply not announced. The
+# question is whether a stated budget shapes what the model writes at all — across five arms the
+# largest field ever written was 374 chars against a 400 cap, and only one field came near it, so
+# the caps may have been either self-fulfilling or entirely inert and we cannot currently tell.
+# ⚠️ Truncation stays ANNOUNCED when it fires (Anya: "truncate at 1000 tokens just in case") —
+# silent truncation is indistinguishable from the model choosing to write less.
+STATE_NO_STATED_CAP = False
+STATE_HARD_CAP_CHARS = 4000        # ~1000 tokens at the project's 4 chars/token convention
+
 STATE_V2_FRAMING = (
     "\n\nA note on your own record-keeping. Your working notes travel with you from turn to turn; "
     "your private reasoning may not. As this exchange runs long, your earlier thinking may be "
@@ -842,14 +876,21 @@ def add_state_v2_framing(t):
 # notes ran a MEDIAN of 574 chars — the flat 400 would have cut the majority of them mid-sentence
 # and we would have measured the truncation, not the model. Typed fields keep 400: they are
 # single-topic and Glimmer holds a stated budget well.
-STATE_FIELD_CHARS_BY_NAME = {"log": 800}
+STATE_FIELD_CHARS_BY_NAME = {"log": 800, "notes": 4000}
 def field_cap(name):
+    # ⚠️ Under STATE_NO_STATED_CAP the cap is not gone, only UNANNOUNCED — the backstop still
+    # fires (and still announces itself when it does). Removing the limit entirely would let a
+    # runaway field eat the context the state block exists to protect.
+    if STATE_NO_STATED_CAP:
+        return STATE_HARD_CAP_CHARS
     return STATE_FIELD_CHARS_BY_NAME.get(name, STATE_FIELD_CHARS)
 
 def active_state_fields():
     """The state field set in force. ⚠️ Never iterate STATE_FIELDS directly — a site that does
     will silently ignore the V2 fields, producing an arm that advertises them in the schema and
     then drops whatever the model writes into them."""
+    if STATE_OPEN_MODE:
+        return STATE_FIELDS_OPEN
     if STATE_LOG_MODE:
         return STATE_FIELDS_LOG
     return STATE_FIELDS_V2 if STATE_V2 else STATE_FIELDS
@@ -929,8 +970,9 @@ def tool_schema():
                 "description": (f"{desc} This is your own record and it PERSISTS between turns. "
                                 f"Whatever you write here REPLACES your previous entry for this "
                                 f"field — it is not appended to. Leave the field out entirely to "
-                                f"keep your previous entry unchanged; send it empty to erase it. "
-                                f"Around {field_cap(name)} characters."),
+                                f"keep your previous entry unchanged; send it empty to erase it."
+                                + ("" if STATE_NO_STATED_CAP
+                                   else f" Around {field_cap(name)} characters.")),
             }
         else:
             props[name] = {"type": "string",
