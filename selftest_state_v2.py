@@ -86,8 +86,16 @@ D.STATE_BLOCK = True
 D.LISTEN_MODE = D.PREDICT_MODE = False
 
 fields = D.active_state_fields()
-check("V2 adds ruled_out and next", {"ruled_out", "next"} <= set(fields))
-check("V2 keeps all four V1 fields", set(D.STATE_FIELDS) <= set(fields))
+check("V2 adds ruled_out", "ruled_out" in fields)
+# ⚠️ These two are ASSERTED DROPS, not omissions. `sent` duplicates data the trimmer never
+# removes; `next` duplicated `open` almost verbatim in both smoke arms. A future re-add should
+# have to argue with this gate rather than slip in.
+check("V2 drops `sent` (duplicates durable tool_call message args)", "sent" not in fields)
+check("V2 drops `next` (was folded into `open`)", "next" not in fields)
+check("`open` carries the folded-in intent", "intend to try next" in fields["open"])
+check("`lexicon` invites omission instead of placeholders", "Leave this field out" in fields["lexicon"])
+check("V1 field set is untouched by the revision",
+      list(D.STATE_FIELDS) == ["lexicon", "confirmed", "open", "sent"])
 
 sch = D.tool_schema()
 req = sch["function"]["parameters"]["required"]
@@ -111,7 +119,7 @@ check("unchanged → identical resubmission is labelled, not counted as an updat
       moves["confirmed"] == "unchanged" and state["confirmed"] == "OLD-CONF")
 check("cleared  → explicit empty still erases", moves["open"] == "cleared" and state["open"] == "")
 check("omitted  → PASSES THROUGH (this is the whole feature)",
-      moves["sent"] == "omitted" and moves["next"] == "omitted")
+      moves["ruled_out"] == "omitted")
 check("omitted field keeps its prior value",
       D.merge_state({"lexicon": "KEEP"}, {})["lexicon"] == "omitted")
 

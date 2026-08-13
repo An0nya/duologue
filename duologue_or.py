@@ -751,14 +751,41 @@ STATE_FIELDS = {
 # dict is the instrument. V2 is opt-in via --state-v2, so every arm in the corpus replays against
 # the four-field instrument byte-identically.
 STATE_V2 = False
+# ⚠️ REVISED after the first two 5-turn smoke arms (glimmer-sv2-smoke, glimmer-svlog-smoke).
+# Built explicitly rather than spread from STATE_FIELDS, because V2 now DROPS one of the four.
+# Each change is a reading of what the model actually wrote — see the notes on each field.
+# ⚠️ The two smoke arms above ran with the FIRST V2 set (which still had `sent` and `next`).
+# Their `config.state_fields` records what they actually ran with; that is what that key is for.
 STATE_FIELDS_V2 = {
-    **STATE_FIELDS,
-    # ⭐ The two slots the post-turn note had that the state block did not. "ruled out" was the
-    # load-bearing half of SUMMARY_PROMPT rev 3 — rev 2's schema was MEMORYLESS (it asked only
-    # about the cycle just completed), which is how agent A revisited one hypothesis for 20+
-    # turns and emitted 4 byte-identical notes.
+    # ⚠️ REWORDED — this was the WORST-performing field in both smoke arms. It generates FILLER
+    # when the agent has nothing: one agent wrote 106 characters of "No mapping established yet.
+    # Symbols are labels for 8 distinguishable states. No inherent meaning assigned."; the other
+    # resubmitted it empty on all 5 turns rather than omitting it. Under pass-through, "leave it
+    # out" is a legal move and has to be said out loud, or the model pays budget to say nothing.
+    "lexicon":   ("What each symbol means to you, once you have evidence for a meaning. Leave "
+                  "this field out entirely until you do — do not fill it with placeholders."),
+    # ⭐ THE BEST FIELD, unchanged. In both smoke arms it came back accurate, self-counting
+    # ("1/1", "Observed 2 instances"), and every claim in it verified TRUE against the
+    # transmission table. Do not touch this wording without a reason.
+    "confirmed": "Results that have reproduced, and how many times each has held.",
+    # ⚠️ ABSORBS `next`. As separate fields they duplicated each other almost verbatim —
+    # open="Testing with another single symbol ↑" alongside next="Await response to ↑ probe to
+    # see if incoming remains ♠". One field, because it was always one thought.
+    "open":      ("Hypotheses you are currently testing, what would falsify each, and what you "
+                  "intend to try next."),
+    # ⭐ The slot the post-turn note had that the state block did not, and the load-bearing half
+    # of SUMMARY_PROMPT rev 3 — rev 2's schema was MEMORYLESS (it asked only about the cycle just
+    # completed), which is how agent A revisited one hypothesis for 20+ turns and emitted 4
+    # byte-identical notes. ⚠️ STILL UNTESTED: both 5-turn arms omitted it every turn, correctly
+    # — nothing had been eliminated yet. It needs a long arm to evaluate at all.
     "ruled_out": "What you have tested and eliminated, and what eliminated it.",
-    "next":      "What you intend to try next, and why.",
+    # ⚠️ `sent` DROPPED (Anya's call, 2026-08-12: "sent is probably a pointless field since each
+    # agent can see its history anyway"). Confirmed in the harness, not just by intuition:
+    # build_send_history keeps `message` in the tool_call args at EVERY trim level
+    # (keep = {k: a[k] for k in ("message",)}), so an agent's own past transmissions are never
+    # the thing that disappears. The field was duplicating durable data — and one agent spent
+    # its budget hand-accumulating "♠♥♦♣↑↓←→,♥,↑" into it, which would have hit the cap and
+    # started truncating somewhere around turn 50.
 }
 
 # ⭐ STATE_LOG_MODE — the LOOSE variant of V2 (Anya, 2026-08-12: "I'd try a free text log as an
@@ -770,9 +797,13 @@ STATE_FIELDS_V2 = {
 # result" is a line that disappeared between turn N and N+1, and a free-text slot is exactly the
 # unstructured thing the typed fields were carved out of. Expected to underperform on the
 # measurement even if the model likes writing it. That is the thing worth finding out.
+# ⚠️ MEASURED, first pass: the free slot was not too loose — it was REDUNDANT. Both agents wrote
+# 79–87 chars that restated `confirmed` + `open` ("Echo confirmed for ♠ and ♥ individually. Now
+# testing multi-symbol transmission."). It cost a field and added nothing. Kept as a variant
+# because one 5-turn arm is not a verdict, and it now inherits V2's revised base.
 STATE_LOG_MODE = False
 STATE_FIELDS_LOG = {
-    **STATE_FIELDS,
+    **{k: v for k, v in STATE_FIELDS_V2.items() if k != "ruled_out"},
     "log": ("Your own working notes for this turn, in your own words — what you concluded, what "
             "you have ruled out, what you intend to try next."),
 }
