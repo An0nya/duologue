@@ -336,10 +336,59 @@ check("⚠️ no stamp text leaks into any field value",
 D.STATE_AGES = False
 D.STATE_MOVES.clear()
 
+# ── TIMING_STAMPS ────────────────────────────────────────────────────────────
+print("\n[identity] TIMING_STAMPS off changes nothing")
+D.TIMING_STAMPS = False
+_h = [{"role": "tool", "content": json.dumps({"status": "transmitted", "sent": "x"})}]
+check("stamp_last_tool is inert when the flag is off",
+      D.stamp_last_tool(_h, "sent_at_s", 5000) is False
+      and "sent_at_s" not in json.loads(_h[0]["content"]))
+
+print("\n[effect] TIMING_STAMPS on")
+D.TIMING_STAMPS = True
+D.CHANNEL_CLOCK[0] = 0
+check("stamp writes SECONDS, not milliseconds",
+      D.stamp_last_tool(_h, "sent_at_s", 13400) and
+      json.loads(_h[0]["content"])["sent_at_s"] == 13,
+      detail=str(json.loads(_h[0]["content"])))
+check("clock_advance accumulates", D.clock_advance(2000) == 2000 and D.clock_advance(3000) == 5000)
+check("clock_advance ignores None / negatives",
+      D.clock_advance(None) == 5000 and D.clock_advance(-9999) == 5000)
+check("stamp targets the LAST tool response, not the first",
+      (lambda h: D.stamp_last_tool(h, "received_at_s", 7000)
+       and "received_at_s" in json.loads(h[-1]["content"])
+       and "received_at_s" not in json.loads(h[0]["content"]))(
+          [{"role": "tool", "content": '{"a":1}'},
+           {"role": "assistant", "content": ""},
+           {"role": "tool", "content": '{"b":2}'}]))
+check("a malformed tool payload fails closed instead of raising",
+      D.stamp_last_tool([{"role": "tool", "content": "not json"}], "sent_at_s", 1000) is False)
+
+# ⭐⭐ THE PROPERTY THE FEATURE EXISTS FOR. Simulate the loop's clock discipline and assert the
+# ordering an agent must be able to derive. A tie (sent == received) is a FAILURE, not a pass —
+# that is exactly what happens if the clock forgets to advance for the agent's own composition.
+D.CHANNEL_CLOCK[0] = 0
+D.TIMING_FLOOR_MS = 2000
+own, sent_at, recv_at = [4000, 9000, 3000, 12000], [], []
+for _i, _gen in enumerate(own):
+    sent_at.append(D.clock_advance(_gen))       # this agent composed for _gen ms
+    D.clock_advance(D.TIMING_FLOOR_MS)          # transit
+    recv_at.append(D.CHANNEL_CLOCK[0])          # partner's signal lands
+check("within a record, received is strictly AFTER sent",
+      all(r > s for s, r in zip(sent_at, recv_at)), detail=f"{sent_at} vs {recv_at}")
+check("⭐ across records, received[k] < sent[k+1] — 'I had already read it'",
+      all(recv_at[k] < sent_at[k + 1] for k in range(len(sent_at) - 1)),
+      detail=f"sent={sent_at} recv={recv_at}")
+check("the clock is strictly monotonic overall",
+      sorted(sent_at + recv_at) == sent_at + recv_at or
+      all(x < y for x, y in zip(sorted(sent_at + recv_at), sorted(sent_at + recv_at)[1:])))
+D.TIMING_STAMPS = False
+D.CHANNEL_CLOCK[0] = 0
+
 # ── resume gate coverage ─────────────────────────────────────────────────────
 print("\n[effect] CONTAMINATING coverage")
 for _k in ("state_fields", "state_v2", "state_diff_history", "label_reasoning",
-           "state_open_mode", "state_no_stated_cap", "state_ages"):
+           "state_open_mode", "state_no_stated_cap", "state_ages", "timing_stamps"):
     check(f"{_k} is gated on resume", _k in D.CONTAMINATING)
 # ⚠️ The absent-key rule: a checkpoint predating a flag must NOT false-mismatch when the flag is
 # off now, but MUST mismatch when it is on — otherwise the natural fix is RESUME_FORCE_CONFIG=1,

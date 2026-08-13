@@ -218,6 +218,12 @@ if "--state-ages" in ARGV_FLAGS:
     # indistinguishable in history from never having engaged. Requires --state-v2.
     # ⚠️ Deliberately NOT folded into --v4 — v4 is the characterised baseline and must stay put.
     D.STATE_AGES = True
+if "--timing-stamps" in ARGV_FLAGS:
+    # ⭐ Two absolute stamps (sent_at_s / received_at_s) REPLACING channel_latency_ms, so the
+    # agent can derive "I had already read their message when I wrote mine" — a fact no single
+    # duration can express. Implies --timing-channel; says WHEN, never who or why.
+    D.TIMING_STAMPS = True
+    D.TIMING_CHANNEL = True
 if "--label-reasoning" in ARGV_FLAGS:
     # ⭐ Mark reasoning inside `content` so the model can tell its own thinking from its speech,
     # without the drop risk that --split-reasoning carries on unverified templates.

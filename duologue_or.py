@@ -975,6 +975,60 @@ STATE_DIFF_HISTORY = False
 # the raw difference would double every age. Requires STATE_V2 (STATE_MOVES is only appended there).
 STATE_AGES = False
 
+# ⭐⭐ TIMING_STAMPS (2026-08-13) — replace the round-trip DURATION with two absolute stamps.
+# ⚠️ THE DEFECT IT FIXES, observed in the corpus and not inferred: `channel_latency_ms` is named
+# after the MEDIUM, and models accept that attribution even when the data contradicts it.
+#   w19-asym:        "The latencies are around 10-26 seconds. This suggests significant distance
+#                     (light-speed delay)."   ← noticed a 2.6x spread and still called it distance
+#   m5-userdeliver:  "12600 ms ... not unreasonable for an interstellar communication"
+# ⭐ Propagation delay between two fixed points is CONSTANT. A round-trip varying 3s -> 63s cannot
+# be the medium; the variance is the far end taking time to think. The number was always evidence
+# of an actor — the label talked the model out of reading it that way (Anya).
+# ⭐⭐ WHAT A DURATION CANNOT EXPRESS, AND THIS IS THE WHOLE POINT: two records each saying
+# "13000 ms" do not compose into a timeline. Two stamps on a shared clock do:
+#     received_at_s[k] < sent_at_s[k+1]   ⇒   "I had already read their message when I wrote mine"
+# That is the exact fact agents re-derive every turn (and lose again when reasoning is trimmed) —
+# see the 150-turn glimmer arm, where A rebuilt its whole send/receive table from scratch at t115.
+# ⚠️ SAYS *WHEN*, NEVER *WHO* OR *WHY*. It does not restore the "reply" claim, which was true under
+# ping-pong and silently false under SIMULTANEOUS — a claim that flips with a flag rots. Causality
+# stays the agent's inference to make from interaction, which is the thing we are studying.
+# ⚠️ Both stamps are the SAME synthetic quantity as before (TIMING_FLOOR_MS + tokens*MS_PER_TOKEN),
+# accumulated rather than delta'd. Nothing new is fabricated. channel_latency_ms is then derivable
+# by subtraction and is DROPPED rather than shipped alongside — its name is the defect.
+# ⚠️ The clock advances for the agent's OWN composition too, not just the partner's delay. Without
+# that, sent_at_s[k+1] lands exactly EQUAL to received_at_s[k] and the ordering is a tie instead of
+# strict — which is the one inference the field exists to support.
+# ⚠️ Requires TIMING_CHANNEL. Seconds, integer: the model has to COMPARE these, and integers
+# compare reliably where "T+00:02:11.7" does not.
+TIMING_STAMPS = False
+CHANNEL_CLOCK = [0]   # ms since channel acquisition. A list so the turn loop advances it without
+                      # a `global` declaration, and so resume can restore it in place.
+
+def clock_advance(ms):
+    CHANNEL_CLOCK[0] += max(0, int(ms or 0))
+    return CHANNEL_CLOCK[0]
+
+def stamp_last_tool(hist, key, value):
+    """Write a timestamp onto the most recent tool response in `hist`.
+
+    ⭐ Deliberately a separate pass rather than a new argument threaded through
+    inject_incoming_signal / deliver_as_user / _deliver: the receiver's stamp lands on the SAME
+    payload inject just touched, so stamping after delivery gets the identical target with three
+    fewer signatures to keep in sync. Two parse sites drifting is a bug this file has already had."""
+    if not TIMING_STAMPS:
+        return False
+    for e in reversed(hist):
+        if e.get("role") != "tool":
+            continue
+        try:
+            p = json.loads(e["content"])
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return False
+        p[key] = value // 1000
+        e["content"] = json.dumps(p, ensure_ascii=False)
+        return True
+    return False
+
 def state_ages(label, turn=None):
     """Per-field staleness for `label`, in that agent's own turns. Read AFTER _merged_state has
     appended this turn's row, so a field written this turn reads as changed now."""
@@ -2398,7 +2452,7 @@ def deliver_as_user(hist, signal, latency_ms=None, extra=None):
     else:
         body = f"Incoming transmission: {signal}"
         if latency_ms is not None:
-            body += f"\nChannel round-trip: {latency_ms} ms."
+            body += f"\nElapsed since your transmission: {latency_ms} ms."
     if extra:
         # ⭐ Instrument log line, not a verdict. Same content as the tool-path payload.
         body += ("\n\nArray log — your logged expectation: {0!r}; sample received: {1!r}; "
@@ -3274,7 +3328,9 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  #   label_reasoning     — rewrites the shape of every assistant message
                  "state_fields", "state_v2", "state_log_mode", "state_open_mode",
                  #   state_ages          — adds a key to every tool response the model reads
-                 "state_no_stated_cap", "state_diff_history", "label_reasoning", "state_ages")
+                                  #   timing_stamps       — replaces channel_latency_ms in every payload
+                 "state_no_stated_cap", "state_diff_history", "label_reasoning",
+                 "state_ages", "timing_stamps")
 
 
 def current_config(scenario_key):
@@ -3328,6 +3384,7 @@ def current_config(scenario_key):
         "label_reasoning": LABEL_REASONING,
         "state_diff_history": STATE_DIFF_HISTORY,
         "state_ages": STATE_AGES,
+        "timing_stamps": TIMING_STAMPS,
         # ⭐ Changes the CONTENT of the rejection the model reads — contaminating, asserted below.
         "verbose_reject": VERBOSE_REJECT,
         # ⭐ POST_TURN_SUMMARY arm identity. All three modes change what the model re-reads.
@@ -3420,7 +3477,10 @@ def save_state(agents, turn, scenario_key):
                    "predictions": PREDICTIONS,
                    "rejections": REJECTIONS,
                    # ⭐ STATE_V2 per-turn pass-through moves. Empty unless STATE_V2.
-                   "state_moves": STATE_MOVES},
+                   "state_moves": STATE_MOVES,
+                   # ⚠️ Without this a resume rewinds the clock and stamps go BACKWARDS
+                   # mid-history — a silent corruption of the one ordering guarantee.
+                   "channel_clock_ms": CHANNEL_CLOCK[0]},
                   f, ensure_ascii=False)
     import os
     os.replace(tmp, STATE_PATH)
@@ -3440,6 +3500,12 @@ def load_state(path):
         if _src:
             _dst[:] = _src
             log(f"[RESUME] restored {len(_src)} {_key} rows")
+    # ⚠️ Restore the channel clock or a resume rewinds it and later stamps read EARLIER than
+    # earlier ones — silently destroying the only ordering guarantee the stamps provide. Absent
+    # key (pre-feature checkpoint, or a fork) correctly starts at 0.
+    if d.get("channel_clock_ms"):
+        CHANNEL_CLOCK[0] = int(d["channel_clock_ms"])
+        log(f"[RESUME] channel clock at {CHANNEL_CLOCK[0] // 1000}s")
     return d["agents"], d["turn"], d.get("scenario"), d.get("config")
 
 
@@ -3787,6 +3853,14 @@ def main():
         # agent ever sees stays in its own notation.
         out_sig = translate(reply, SYMS[current], SYMS[other]) if (PER_AGENT_VOCAB and reply) else reply
 
+        # ⭐ TIMING_STAMPS: advance the shared clock by how long THIS agent spent composing, stamp
+        # its own record with the send time, then advance again for transit so the partner's
+        # arrival stamp is strictly later. Ordering across an agent's own records comes out as
+        # sent < received < next sent, which is the inference the field exists to support.
+        if TIMING_STAMPS and latency is not None:
+            stamp_last_tool(agent["hist"], "sent_at_s", clock_advance(latency))
+            clock_advance(TIMING_FLOOR_MS)
+
         def _deliver(sender, receiver, sig, lat, extra=None):
             if INCOMING_AS_USER:
                 # ⭐ Uniform user-role delivery on EVERY turn, including first contact — that
@@ -3818,9 +3892,19 @@ def main():
                 for snd in ("A", "B"):
                     if snd in pending:
                         sig, lat = pending.pop(snd)
-                        _deliver(snd, "B" if snd == "A" else "A", sig, lat)
+                        rcv = "B" if snd == "A" else "A"
+                        _deliver(snd, rcv, sig, None if TIMING_STAMPS else lat)
+                        # ⭐ Under SIMULTANEOUS both arrivals land at the same clock value — which
+                        # is TRUE and is exactly what distinguishes the mode. The stamps stay
+                        # honest; only what they imply about who-saw-what changes.
+                        stamp_last_tool(agents[rcv]["hist"], "received_at_s", CHANNEL_CLOCK[0])
         else:
-            _deliver(current, other, out_sig, latency, extra=pending_feedback.get(other))
+            # ⚠️ lat=None under TIMING_STAMPS suppresses `channel_latency_ms` — the duration is
+            # derivable as received_at_s - sent_at_s, and shipping both would keep the field whose
+            # NAME is the defect we are fixing.
+            _deliver(current, other, out_sig, None if TIMING_STAMPS else latency,
+                     extra=pending_feedback.get(other))
+            stamp_last_tool(agents[other]["hist"], "received_at_s", CHANNEL_CLOCK[0])
 
         trim_history(agents["A"]["hist"])
         trim_history(agents["B"]["hist"])

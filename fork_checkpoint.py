@@ -88,7 +88,69 @@ for lab, ag in out["agents"].items():
                     v = a[k]
                     st[k] = v.strip() if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
     ag["state"] = st
-    report.append((lab, old_pairs, keep, {k: len(v) for k, v in st.items()}))
+
+    # ⛔⛔ STRIP INCOMING THAT ARRIVED FROM A CUT TURN. The delivery offsets are asymmetric —
+    # A.incoming[k] == B.sent[k] (scenario turn 2k+1) but B.incoming[j] == A.sent[j+1]
+    # (scenario turn 2j+2) — because the partner stamps the agent's record on its NEXT turn.
+    # So cutting at turn N leaves B holding A's turn-N transmission: a message from the future
+    # we are about to re-run. The re-run then APPENDS the new turn-N message to that same record
+    # via the accumulate-don't-clobber path, and the agent reads two conflicting signals in one
+    # payload. That is exactly the unexplained ['♠','♥'] in the first glimmer fork.
+    stripped = 0
+    tools = [e for e in ag["hist"] if e.get("role") == "tool"]
+    for idx, e in enumerate(tools):
+        src_turn = 2 * idx + 1 if lab == "A" else 2 * idx + 2
+        if src_turn < AT:
+            continue
+        try:
+            p = json.loads(e["content"])
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if p.pop("incoming_signal", None) is not None:
+            p.pop("received_at_s", None)
+            p.pop("channel_latency_ms", None)
+            e["content"] = json.dumps(p, ensure_ascii=False)
+            stripped += 1
+    report.append((lab, old_pairs, keep, {k: len(v) for k, v in st.items()}, stripped))
+
+# ⚠️ --restamp-timing: convert INHERITED records from channel_latency_ms to sent_at_s/received_at_s
+# before the run continues in the new format. Without this the agent reads one timing format for
+# the kept turns and a different one afterwards, which is a format change mid-history — a confound
+# indistinguishable from the thing the stamps are meant to test.
+# ⭐ Replays the harness's own clock discipline (gen time from the RECORDED completion_tokens, then
+# transit) across both agents in scenario-turn order, so the two share one monotonic clock exactly
+# as they will live. Sets channel_clock_ms so the resumed run continues from the right instant.
+if "--restamp-timing" in ARGS:
+    FLOOR, PER = 200 * 10, 20              # TIMING_FLOOR_MS, TIMING_MS_PER_TOKEN
+    tools = {l: [e for e in out["agents"][l]["hist"] if e.get("role") == "tool"]
+             for l in out["agents"]}
+    ctoks = {l: out["agents"][l]["completion_tokens"] for l in out["agents"]}
+    clock, stamped = 0, 0
+    for t in range(AT):
+        cur = "A" if t % 2 == 0 else "B"
+        oth = "B" if cur == "A" else "A"
+        k = t // 2
+        if k >= len(tools[cur]):
+            continue
+        gen = FLOOR + int((ctoks[cur][k] if k < len(ctoks[cur]) else 300)) * PER
+        clock += gen
+        for lab, key, idx in ((cur, "sent_at_s", k), (oth, "received_at_s", (t - 1) // 2)):
+            if key == "received_at_s":
+                clock += FLOOR                      # transit
+            if 0 <= idx < len(tools[lab]):
+                try:
+                    p = json.loads(tools[lab][idx]["content"])
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                p.pop("channel_latency_ms", None)   # its NAME is the defect — do not carry it
+                p[key] = clock // 1000
+                tools[lab][idx]["content"] = json.dumps(p, ensure_ascii=False)
+                stamped += 1
+    out["channel_clock_ms"] = clock
+    leftover = sum(1 for l in tools for e in tools[l] if "channel_latency_ms" in e["content"])
+    print(f"  restamped {stamped} tool responses; clock -> {clock // 1000}s; "
+          f"{leftover} records still carry channel_latency_ms"
+          f"{' ⚠️ CHECK THIS' if leftover else ' ✅'}")
 
 out["state_moves"] = [m for m in (out.get("state_moves") or []) if m.get("turn", 0) < AT]
 out["turn"] = AT
@@ -99,11 +161,12 @@ with open(dst, "w") as f:
 
 print(f"forked {SRC}\n    -> {dst}   at turn {AT}  (next actor: "
       f"{'A' if AT % 2 == 0 else 'B'})")
-for lab, old, keep, sizes in report:
+for lab, old, keep, sizes, stripped in report:
     lv = LEVELS.get(lab, 0)
     print(f"  {lab}: {old} -> {keep} turns kept, level={lv}"
           f"{' (DEFAULT 0 — verify it fits, see docstring)' if lab not in LEVELS else ''}, "
-          f"state {sizes}")
+          f"state {sizes}"
+          + (f", stripped {stripped} future incoming" if stripped else ""))
 if SETS:
     print(f"  config overrides written: {SETS}")
 print(f"  state_moves: {len(d.get('state_moves') or [])} -> {len(out['state_moves'])} rows")
