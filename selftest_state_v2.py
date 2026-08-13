@@ -279,10 +279,67 @@ D.STATE_DIFF_HISTORY = False
 check("framing sentence absent when the feature is off",
       D.STATE_DIFF_FRAMING not in D.add_state_v2_framing("X"))
 
+# ── STATE_AGES ───────────────────────────────────────────────────────────────
+# ⭐⭐ THE IDENTITY HALF IS THE CONTROL FOR THIS FEATURE. A no-op ARM at temp 0.6 cannot
+# distinguish "the code broke it" from "a different sample", so proving the flag-off path unchanged
+# is a job for a gate, not a run (Anya, 2026-08-13). Cheaper AND it actually answers the question.
+print("\n[identity] STATE_AGES off is byte-identical to the pre-feature echo")
+D.STATE_V2 = True
+D.STATE_AGES = False
+D.STATE_MOVES.clear()
+_st = {k: "" for k in D.active_state_fields()}
+_echo_off = D._state_echo(_st, {"confirmed": "x"}, "A", 2)
+check("flag off yields exactly {'your_state': ...}", list(_echo_off) == ["your_state"],
+      detail=str(list(_echo_off)))
+check("flag off echoes the MERGED state (pass-through intact)",
+      _echo_off["your_state"]["confirmed"] == "x")
+check("state_ages() is inert when the flag is off", D.state_ages("A", 2) == {})
+
+print("\n[effect] STATE_AGES on")
+D.STATE_MOVES.clear()
+_st = {k: "" for k in D.active_state_fields()}
+D.STATE_AGES = True
+_e1 = D._state_echo(_st, {"definitions": "d", "confirmed": "c"}, "A", 2)   # A turn 0
+check("ages key appears when the flag is on", "your_state_ages" in _e1)
+_ages1 = _e1["your_state_ages"]
+check("a field written this turn reads as changed now",
+      _ages1["definitions"] == "changed this turn", detail=_ages1["definitions"])
+check("a field never written says so", _ages1["open"] == "never written", detail=_ages1["open"])
+# B interleaves — its rows must NOT age A's fields. This is the bug the "own turns" rule prevents.
+D._state_echo({k: "" for k in D.active_state_fields()}, {"open": "b"}, "B", 3)
+for _t in (4, 6, 8):                                  # A resubmits IDENTICAL content = unchanged
+    D._state_echo(_st, {"definitions": "d", "confirmed": "c"}, "A", _t)
+    D._state_echo({k: "" for k in D.active_state_fields()}, {"open": "b"}, "B", _t + 1)
+_ages2 = D.state_ages("A", 8)
+check("⭐ an UNCHANGED resubmit does NOT reset the clock (Anya: 'changed', not 'touched')",
+      _ages2["definitions"] == "last changed 3 turns ago", detail=_ages2["definitions"])
+check("ages count the AGENT'S OWN turns, not interleaved scenario turns",
+      "3 turns ago" in _ages2["confirmed"], detail=_ages2["confirmed"])
+_e3 = D._state_echo(_st, {"definitions": "NEW"}, "A", 10)
+check("a real change resets the clock",
+      _e3["your_state_ages"]["definitions"] == "changed this turn")
+check("...without resetting its neighbours",
+      _e3["your_state_ages"]["confirmed"] == "last changed 4 turns ago",
+      detail=_e3["your_state_ages"]["confirmed"])
+# ⚠️ An explicit empty ("cleared") is a deliberate act and must count as a change, or a model that
+# empties a field would be told it is stale for the rest of the run.
+_e4 = D._state_echo(_st, {"confirmed": ""}, "A", 12)
+check("an explicit CLEAR counts as a change",
+      _e4["your_state_ages"]["confirmed"] == "changed this turn",
+      detail=_e4["your_state_ages"]["confirmed"])
+check("singular turn is not pluralised",
+      "1 turn ago" in D._state_echo(_st, {}, "A", 14)["your_state_ages"]["confirmed"],
+      detail=D.state_ages("A", 14)["confirmed"])
+# ⚠️ The stamp must never reach the field VALUE — an inline stamp gets round-tripped into content.
+check("⚠️ no stamp text leaks into any field value",
+      not any("last changed" in v for v in _e4["your_state"].values()))
+D.STATE_AGES = False
+D.STATE_MOVES.clear()
+
 # ── resume gate coverage ─────────────────────────────────────────────────────
 print("\n[effect] CONTAMINATING coverage")
 for _k in ("state_fields", "state_v2", "state_diff_history", "label_reasoning",
-           "state_open_mode", "state_no_stated_cap"):
+           "state_open_mode", "state_no_stated_cap", "state_ages"):
     check(f"{_k} is gated on resume", _k in D.CONTAMINATING)
 # ⚠️ The absent-key rule: a checkpoint predating a flag must NOT false-mismatch when the flag is
 # off now, but MUST mismatch when it is on — otherwise the natural fix is RESUME_FORCE_CONFIG=1,

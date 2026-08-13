@@ -949,6 +949,71 @@ STATE_HARD_CAP_CHARS = 4000        # ~1000 tokens at the project's 4 chars/token
 # killed the state block once already ("the system didn't update the lexicon"). So the disclosure
 # lives in the SYSTEM prompt: read first, cached prefix, free after turn one.
 STATE_DIFF_HISTORY = False
+
+# ⭐⭐ STATE_AGES (2026-08-13) — stamp the `your_state` echo with how stale each field is.
+# ⚠️ THE PROBLEM IT FIXES, measured on the 150-turn `glimmer-diff-smoke` arm: pass-through means
+# the block NEVER dies, so a model that stops writing is handed a full, healthy-looking block that
+# is 110 turns out of date, with nothing marking its age. B was reasoning about the sequence-buildup
+# era at t145 while its notes described a turn-35 echo hypothesis. Under V1's erase semantics that
+# failure was at least VISIBLE (empty block); pass-through made it invisible.
+# ⭐ Anya's framing, and it is the stronger one: this is ANTI-ABANDONMENT before it is
+# anti-staleness. The echo is the only per-turn evidence the block exists at all — three different
+# behaviours (omitted / resubmitted-identical / never-engaged) render byte-identically as NOTHING in
+# history, so the model reads its own past as a record of its own declining engagement. B retyped
+# all 619 chars NINE times and every one of those turns renders blank.
+# ⚠️ SIBLING KEY, never inline in the value. An inline stamp ("…text… [57 turns ago]") gets
+# round-tripped back into the field the next time the model rewrites it, and the stamp becomes part
+# of the content. A separate key has no contamination path.
+# ⚠️ PURELY FACTUAL WORDING — no "consider updating this". That is the omission-generalisation law
+# (`lexicon`, 2026-08-12): under an OPTIONAL schema a per-field instruction about how to treat the
+# block generalises across the WHOLE block, and took it from healthy to 0 updated / 20 omitted.
+# State the fact; let the model draw its own inference.
+# ⭐ "CHANGED", not "touched" (Anya's call): an `unchanged` resubmit does NOT reset the clock,
+# because the field's job is reporting how old the INFORMATION is, not crediting retyping. B's nine
+# identical resubmits would have read "last changed 9 turns ago" — true, and the useful thing to say.
+# ⚠️ Counted in the AGENT'S OWN turns, not scenario turns: scenario turns interleave A and B, so
+# the raw difference would double every age. Requires STATE_V2 (STATE_MOVES is only appended there).
+STATE_AGES = False
+
+def state_ages(label, turn=None):
+    """Per-field staleness for `label`, in that agent's own turns. Read AFTER _merged_state has
+    appended this turn's row, so a field written this turn reads as changed now."""
+    if not (STATE_AGES and STATE_V2):
+        return {}
+    rows = [m for m in STATE_MOVES if m.get("agent") == label]
+    if not rows:
+        return {}
+    now = len(rows) - 1
+    out = {}
+    for name in active_state_fields():
+        last = None
+        for i, m in enumerate(rows):
+            if (m.get("moves") or {}).get(name) in ("updated", "cleared"):
+                last = i
+        if last is None:
+            out[name] = "never written"
+        elif last == now:
+            out[name] = "changed this turn"
+        else:
+            n = now - last
+            out[name] = f"last changed {n} turn{'' if n == 1 else 's'} ago"
+    return out
+
+def _state_echo(state, new_state, label, turn):
+    """The state keys to splice into a tool-response payload.
+
+    ⚠️ Single construction site for both payload paths (transmitted / listening) so the two cannot
+    drift — `state_from` and its inline copy in process_tool_calls had ALREADY drifted once.
+    ⭐ With STATE_AGES off this returns exactly {"your_state": ...}, byte-identical to the
+    pre-2026-08-13 construction. That identity is asserted in selftest_state_v2.py rather than
+    inferred from a rerun: a no-op arm at temp 0.6 cannot distinguish "code broke it" from "different
+    sample", so the control for this change is a gate, not an arm (Anya)."""
+    echo = {"your_state": _merged_state(state, new_state, label, turn)}
+    ages = state_ages(label, turn)
+    if ages:
+        echo["your_state_ages"] = ages
+    return echo
+
 STATE_DIFF_FRAMING = (
     " Older turns in this record show only the fields you changed on that turn; fields you left "
     "as they were are not repeated. Your notes are intact — the current version of every field is "
@@ -3025,7 +3090,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 "note": ("You elected not to transmit this turn. Nothing was sent — this was your "
                          "choice and not a fault. The channel is open and you will still receive "
                          "anything the other party sends."),
-                **({"your_state": _merged_state(state, new_state, label, turn)}
+                **(_state_echo(state, new_state, label, turn)
                    if (STATE_BLOCK and new_state is not None) else {}),
             })
         else:
@@ -3066,7 +3131,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
                 payload = {"status": "transmitted", "sent": reply}
                 if STATE_BLOCK and state is not None:
-                    payload["your_state"] = _merged_state(state, new_state, label, turn)
+                    payload.update(_state_echo(state, new_state, label, turn))
                     _cut = [k for k, v in state.items() if "…[TRUNCATED]" in v]
                     if _cut:
                         # ⚠️ V1 wording preserved byte-identically — this payload is READ BY THE
@@ -3208,7 +3273,8 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  #   state_diff_history  — what history survives compression
                  #   label_reasoning     — rewrites the shape of every assistant message
                  "state_fields", "state_v2", "state_log_mode", "state_open_mode",
-                 "state_no_stated_cap", "state_diff_history", "label_reasoning")
+                 #   state_ages          — adds a key to every tool response the model reads
+                 "state_no_stated_cap", "state_diff_history", "label_reasoning", "state_ages")
 
 
 def current_config(scenario_key):
@@ -3261,6 +3327,7 @@ def current_config(scenario_key):
         "split_reasoning": SPLIT_REASONING,
         "label_reasoning": LABEL_REASONING,
         "state_diff_history": STATE_DIFF_HISTORY,
+        "state_ages": STATE_AGES,
         # ⭐ Changes the CONTENT of the rejection the model reads — contaminating, asserted below.
         "verbose_reject": VERBOSE_REJECT,
         # ⭐ POST_TURN_SUMMARY arm identity. All three modes change what the model re-reads.
