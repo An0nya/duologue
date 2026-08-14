@@ -1,6 +1,21 @@
 #!/usr/bin/env python3
 """Run one duologue_or arm against a named OpenRouter model.
 
+⛔⛔ OPEN ACTION (2026-08-14) — PROMOTE TO MODULE DEFAULTS, NOT YET DONE ⛔⛔
+    A bare `--v4` gets NONE of the 2026-08-13/14 work: every flag below defaults to False,
+    so a session that forgets them silently runs a worse harness. Full rationale and
+    evidence: memory `plan_duologue_toolcontract_framing.md`, the standing block at the top.
+      --state-diff-history   PROMOTE  (no state cliff; 61% retained at level 8, 3 models)
+      --timing-stamps        PROMOTE  (channel_latency_ms is DEMONSTRATED to mislead)
+      --state-ages           PENDING REVIEW of the six v5 arms — Anya's call, 08-14
+      --split-reasoning      do NOT   (cannot fail safe on OpenRouter; needs a template gate)
+      --label-reasoning      do NOT   (no independent evidence; costs a trim level)
+    ⚠️ WHEN PROMOTING, PIN --v3 *AND* --v4 OFF FOR EACH. Presets are pinned reproductions;
+      a preset whose meaning drifts is worse than no preset. This already bit once, when
+      STATE_V2 became a default and --v3 silently inherited it. New handles go to --v5.
+    ⭐ Already unconditional, no flag needed: the your_state_ages strip and escalate_level.
+
+
     python3 run_or_arm.py <model-id> <label> [max_tokens] [effort|-] [turns] \
                           [reasoning_max] [n_ctx]  [--resume <state.json>] \
                           [--scenario 18|19]
