@@ -2940,9 +2940,60 @@ def _label_reasoning(rc, content):
     return f"{marked}\n{content}" if content else marked
 
 
+_SALVAGE_PAIR = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _sanitize_tool_args(tool_calls):
+    """⛔ NEVER let an unparseable `arguments` string into `hist`. Repairs in place.
+
+    ⚠️⚠️ THE FAILURE THIS EXISTS FOR (lagunaS-v5, 2026-08-14): a completion truncated
+    mid-string leaves `arguments` as invalid JSON. The harness handled it fine LOCALLY
+    (classified channel_error, asked the model to retry) — but the malformed message was
+    already in `hist` and got written to the checkpoint. Providers validate tool_call
+    arguments on INPUT, so every subsequent request replays the poison:
+        HTTP 400 "Invalid JSON in tool call arguments"
+    The arm died at turn 22 and **every resume died at turn 22 again, instantly.**
+    A checkpoint is permanently unresumable once this lands in it.
+
+    ⭐ Repair, do NOT drop the turn. Deleting the assistant message would orphan its tool
+    response — and that tool response is the ONLY copy of the partner's incoming signal
+    (inject_incoming_signal writes into the receiver's hist; nothing pending is persisted),
+    so dropping it silently loses a real transmission and desyncs the two agents.
+
+    Salvage keeps every COMPLETE "key": "value" pair from the valid prefix and discards the
+    truncated tail. On lagunaS this recovered {"message": "←"} from 91 truncated chars; the
+    lost `confirmed` fragment was a strict prefix of text already intact in agent state.
+    """
+    for tc in tool_calls or []:
+        fn = tc.get("function") or {}
+        raw = fn.get("arguments")
+        if raw is None:
+            fn["arguments"] = "{}"
+            continue
+        try:
+            json.loads(raw or "{}")
+            continue                      # already valid — the overwhelmingly common path
+        except (json.JSONDecodeError, TypeError):
+            pass
+        salvaged = {}
+        for k, v in _SALVAGE_PAIR.findall(raw):
+            try:
+                salvaged[json.loads(f'"{k}"')] = json.loads(f'"{v}"')
+            except json.JSONDecodeError:
+                continue                  # a pair that is itself malformed is not salvageable
+        fn["arguments"] = json.dumps(salvaged, ensure_ascii=False)
+        log(f"[GUARD] ⛔ malformed tool_call arguments ({len(raw)}ch) — repaired to "
+            f"{len(salvaged)} salvaged field(s): {sorted(salvaged)}. "
+            f"Checkpoint stays resumable. Raw prefix: {raw[:120]!r}")
+    return tool_calls
+
+
 def _assistant_msg(hist_content, rc, content, tool_calls):
     """Build the assistant history entry for one turn — the ONLY place that decides whether
     reasoning and content stay separate or get merged.
+
+    ⭐ Also the single choke point for _sanitize_tool_args — see that function for why a
+    malformed `arguments` string must never reach `hist`.
 
     ⭐ Every hist.append({"role": "assistant", ...}) site goes through here so the two modes
     cannot drift apart. SPLIT_REASONING off reproduces the old single merged string exactly,
@@ -2950,6 +3001,7 @@ def _assistant_msg(hist_content, rc, content, tool_calls):
     hist_content is the ORIGINAL content, tags and all — preserved, not re-derived).
     See the SPLIT_REASONING comment at the top of the file for why this exists.
     """
+    _sanitize_tool_args(tool_calls)
     if not SPLIT_REASONING:
         # ⚠️ LABEL_REASONING re-derives from (rc, content) instead of using the pre-merged
         # hist_content, because hist_content has already lost the boundary. When rc was recovered

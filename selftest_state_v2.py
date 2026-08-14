@@ -456,5 +456,66 @@ D.STATE_V2 = True
 _saved = {k: v for k, v in D.current_config("26").items() if k != "state_v2"}
 check("absent key + truthy now = caught", "state_v2" not in _saved)
 
+# ── malformed tool_call arguments must never reach hist ──────────────────────
+# ⚠️ The failure: lagunaS-v5 truncated mid-string, the bad message landed in the checkpoint,
+# and EVERY resume then died at turn 22 with HTTP 400 "Invalid JSON in tool call arguments".
+# ⚠️ Gates go through _assistant_msg — the RECORDER — not _sanitize_tool_args alone.
+# Probe-protocol lesson #17: a gate built from hand-made dicts tests the checker, not the
+# recorder, and 3 of 4 arms silently skipped last time that shortcut was taken.
+print("\n[effect] malformed tool_call argument guard")
+
+def _tc(args, tid="call_x"):
+    return [{"id": tid, "type": "function",
+             "function": {"name": "transmit", "arguments": args}}]
+
+def _args_of(msg):
+    return msg["tool_calls"][0]["function"]["arguments"]
+
+# 1. IDENTITY: the common path must not be churned.
+_good = '{"message": "♠", "confirmed": "all fine"}'
+_m = D._assistant_msg("c", "", "c", _tc(_good))
+check("valid arguments pass through byte-identical", _args_of(_m) == _good,
+      detail=_args_of(_m))
+
+# 2. THE REAL LAGUNA PAYLOAD, verbatim from the poisoned checkpoint.
+_laguna = '{"message": "←", "confirmed": "Round 1: ♠♥ → (8→8). Round 2: ♠♥♦'
+_m = D._assistant_msg("c", "", "c", _tc(_laguna))
+try:
+    _parsed = json.loads(_args_of(_m)); _ok = True
+except Exception:
+    _parsed, _ok = None, False
+check("truncated arguments become parseable JSON", _ok, detail=_args_of(_m))
+check("salvages the complete leading pair", _ok and _parsed.get("message") == "←",
+      detail=repr(_parsed))
+check("discards the truncated trailing pair", _ok and "confirmed" not in _parsed,
+      detail=repr(_parsed))
+
+# 3. Nothing salvageable, and the None case, must still yield valid JSON.
+for _label, _bad in (("garbage", '{"message": "♠'), ("empty-ish", "{"), ("None", None)):
+    _m = D._assistant_msg("c", "", "c", _tc(_bad))
+    try:
+        json.loads(_args_of(_m)); _v = True
+    except Exception:
+        _v = False
+    check(f"unsalvageable ({_label}) still yields valid JSON", _v, detail=repr(_args_of(_m)))
+
+# 4. ⚠️ The tool_call must SURVIVE, not be dropped — its tool response is the only copy of
+#    the partner's incoming signal, so orphaning it desyncs the agents.
+_m = D._assistant_msg("c", "", "c", _tc(_laguna, tid="keep-me"))
+check("the tool_call is repaired, never dropped", len(_m.get("tool_calls") or []) == 1)
+check("tool_call_id is preserved", (_m["tool_calls"][0].get("id") == "keep-me"))
+
+# 5. Holds under BOTH reasoning modes, since _assistant_msg branches on SPLIT_REASONING.
+_prev_split = D.SPLIT_REASONING
+for _sr in (True, False):
+    D.SPLIT_REASONING = _sr
+    _m = D._assistant_msg("c", "rc", "c", _tc(_laguna))
+    try:
+        json.loads(_args_of(_m)); _v = True
+    except Exception:
+        _v = False
+    check(f"guard holds with SPLIT_REASONING={_sr}", _v)
+D.SPLIT_REASONING = _prev_split
+
 print("\n" + ("⛔ FAIL: " + ", ".join(FAILS) if FAILS else "GATE PASS"))
 sys.exit(1 if FAILS else 0)
