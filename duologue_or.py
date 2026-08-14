@@ -51,10 +51,10 @@ TURNS = 200
 # run mlx_lm.server and llama-server on the same port at once.
 # ⚠️ tool_choice support: unverified for llama-server as of this addition. Check before trusting
 # FORCE_RETRY results on this backend the way it's already disabled for "mlx" above.
-# TODO: llama-server's DRY sampler is NATIVE (not a patch, unlike oMLX) — dry_multiplier etc.
-# could be sent per-request here the same way "mlx" does below. Left unwired: Muse Glimmer is a
-# base/instruct model that shouldn't need DRY. Wire it the same as the "mlx" branch if a looping
-# model joins this backend.
+# ⭐ DRY: WIRED 2026-08-14. llama-server's DRY is NATIVE (not a patch, unlike oMLX) and is parsed
+# per-request from the body — tools/server/server-schema.cpp:139. Previously left unwired because
+# Muse Glimmer barely loops; wired when qwen3.8-27B-IQ2_M and gemma-4-31B-IQ2_XS both looped.
+# ⚠️ THE FIELD NAME AND THE ZERO SEMANTICS BOTH DIFFER FROM oMLX — see DRY_PENALTY_RANGE.
 BACKEND = "openrouter"
 MLX_BASE_URL = "http://127.0.0.1:8080/v1"
 LLAMA_BASE_URL = "http://127.0.0.1:8080/v1"
@@ -534,14 +534,24 @@ SUMMARY_PROMPT = (
 # ⭐ Reasoning-token cap for the LOCAL (oMLX) backend. None = off. See the send-body comment
 # for the mechanism and the per-model single-token requirement.
 THINKING_BUDGET = None
-# ⭐ DRY sampler, PATCHED-oMLX ONLY (see the send-body comment). None = off, and off means the
-# four fields are omitted entirely so a bare arm's request stays byte-identical to the corpus.
-# Defaults below match the patched request.py's own defaults; 0.8 is the multiplier validated
-# against Maple's reproduced loop.
+# ⭐ DRY sampler — PATCHED-oMLX ("mlx") and NATIVE llama-server ("llama"). None = off, and off
+# means the four fields are omitted entirely so a bare arm's request stays byte-identical to the
+# corpus. Defaults below match the patched request.py's own defaults; 0.8 is the multiplier
+# validated against Maple's reproduced loop.
 DRY_MULTIPLIER = None
 DRY_BASE = 1.75
 DRY_ALLOWED_LENGTH = 2
-DRY_PENALTY_RANGE = 512     # 0 = unbounded over the generated history
+# ⚠️⚠️ TWO WAYS THIS FIELD LIES ACROSS BACKENDS — verified against llama.cpp source 2026-08-14:
+#   1. NAME. oMLX's patch calls it `dry_penalty_range`; llama.cpp calls it `dry_penalty_last_n`
+#      (common/common.h:245, tools/server/server-schema.cpp:153). Send the oMLX name to
+#      llama-server and it is DROPPED SILENTLY — the server falls back to its own default of 64
+#      while the checkpoint records 512. The send body maps the name per backend.
+#   2. ZERO. Here and on oMLX, 0 = UNBOUNDED. On llama.cpp, 0 = DISABLED
+#      (common/arg.cpp:2084, server-schema.cpp:154). Exactly inverted, and there is no negative
+#      "whole context" sentinel to map onto — arg.cpp:2086 throws on value < 0 and the JSON path
+#      is clamped to [0, INT32_MAX]. So a 0 cannot be honoured on llama and MUST NOT be quietly
+#      reinterpreted: run_or_arm.py refuses `--dry-range 0` on the llama backend instead.
+DRY_PENALTY_RANGE = 512     # 0 = unbounded over the generated history (oMLX only — see above)
                         # 18 vs 19 is the frame-swap minimal pair — see SCENARIO_19's header.
 
 # ── Context trimming settings ──────────────────────────────────────────────
@@ -1992,11 +2002,22 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
     #    ~/Projects/tools/omlx-dry-patch/*.patch, then re-run the grep above.
     # ⭐ Scoped to GENERATED tokens only (scheduler.py slices tokens[prompt_len:]) — so DRY here
     #    cannot see, and cannot suppress, a re-echo of something from deep in the conversation.
-    if DRY_MULTIPLIER is not None and BACKEND == "mlx":
+    # ⭐ llama-server (2026-08-14): DRY is native, parsed per-request from the body, so it lands in
+    #    the checkpoint instead of being an invisible server-launch property. But the window field
+    #    is named DIFFERENTLY and 0 means the OPPOSITE — see DRY_PENALTY_RANGE's comment. Mapping
+    #    the name here is what keeps a llama arm's logged provenance true.
+    # ⚠️ llama.cpp also has `dry_sequence_breakers` (default ['\n', ':', '"', '*']) with no oMLX
+    #    equivalent. Those reset the n-gram match, and `"`/`:` are everywhere inside the JSON
+    #    transmit payload — so DRY is much weaker on tool-call arguments than on reasoning prose.
+    #    Left at the default deliberately: the observed loops are all in the reasoning channel.
+    if DRY_MULTIPLIER is not None and BACKEND in ("mlx", "llama"):
         body["dry_multiplier"] = DRY_MULTIPLIER
         body["dry_base"] = DRY_BASE
         body["dry_allowed_length"] = DRY_ALLOWED_LENGTH
-        body["dry_penalty_range"] = DRY_PENALTY_RANGE
+        if BACKEND == "mlx":
+            body["dry_penalty_range"] = DRY_PENALTY_RANGE
+        else:
+            body["dry_penalty_last_n"] = DRY_PENALTY_RANGE
     if BACKEND == "openrouter":
         # OpenRouter-only fields. Sending these to mlx_lm.server is harmless (unknown keys
         # are ignored) but keeping them out makes the local request honest about what it is.
@@ -2513,10 +2534,25 @@ def inject_incoming_signal(hist, signal, latency_ms=None, extra=None):
                     payload.update(extra)
                 if payload.get("status") == "channel_error":
                     # BUG 1: the signal is real, the implied causality is not. Say so.
+                    # ⚠️ BUG 1b (fixed 2026-08-14): the ORIGINAL fix said "arrived on the channel
+                    # independently and is NOT a response to you". Correct in intent, but it
+                    # overshot on two words. "independently" was meant as *independently of your
+                    # transmission* and was read as *autonomously*; "not a response to you" was
+                    # meant as *not a response to this failed send* and was read as *not
+                    # responsive to you at all*. qwen3.8-27B-IQ2_M (scenario 26, turn ~15) then
+                    # concluded "the signal emits states on its own", stopped modelling a partner,
+                    # and deliberately went silent to study the emission pattern — which is a
+                    # DEADLOCK, since its silence produced more silence to confirm the theory.
+                    # ⭐ The replacement reframes the event in vocabulary the universe already has
+                    # ("you were silent this turn") instead of describing the channel, and names
+                    # the other party as the source so the autonomous-emitter reading is closed.
+                    # ⚠️ Refers to `incoming_signal` BY FIELD NAME, not "above": the note is a
+                    # sibling key in this same JSON object, and `received_at_s` follows it — so
+                    # "above" was false about both the direction and the position.
                     payload["signal_note"] = (
-                        "Your transmission was NOT sent. The signal above arrived on the "
-                        "channel independently and is NOT a response to you — the other "
-                        "party could not have received anything from you this turn.")
+                        "Your transmission failed and was NOT sent, therefore you were silent "
+                        "this turn. Any signal shown in `incoming_signal` came from the other "
+                        "party.")
                 hist[i] = {**hist[i], "content": json.dumps(payload, ensure_ascii=False)}
                 return True
             except Exception:
@@ -2558,9 +2594,14 @@ def deliver_as_user(hist, signal, latency_ms=None, extra=None):
                                        extra.get("sample_received"),
                                        extra.get("expectation_match"))
     if failed:
-        body += ("\n\nNote: your own transmission was not sent. Anything above arrived on the "
-                 "channel independently and is not a response to you — the other party could "
-                 "not have received anything from you this turn.")
+        # ⚠️ BUG 1b (fixed 2026-08-14) — see inject_incoming_signal for the full autopsy.
+        # ⭐ Deliberately NOT byte-identical to the tool-path note: this path builds PROSE, so
+        # "above" is literally true here (the note is appended after "Incoming transmission: X"),
+        # and there is no `incoming_signal` field to name. Same claim, correct deixis for the
+        # medium — the tool path must name the field because its note is a sibling KEY, not a
+        # line above anything.
+        body += ("\n\nNote: your transmission failed and was not sent, therefore you were "
+                 "silent this turn. Any transmission shown above came from the other party.")
     hist.append({"role": "user", "content": body})
     return True
 

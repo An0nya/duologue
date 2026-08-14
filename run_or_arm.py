@@ -274,13 +274,13 @@ if "--thinking-budget" in ARGV_FLAGS:
     # ⚠️ oMLX/mlx backend only; ignored on OpenRouter (which uses reasoning.max_tokens).
     D.THINKING_BUDGET = int(ARGV_FLAGS["--thinking-budget"])
 if "--dry" in ARGV_FLAGS:
-    # ⚠️ PATCHED oMLX ONLY. An unpatched server accepts these fields and ignores them silently,
-    # so the arm would log DRY and not have it. Gate below verifies the install before launch.
+    # ⚠️ PATCHED oMLX, or NATIVE llama-server. Both accept these fields and can ignore them
+    # silently, so the arm would log DRY and not have it. Gates below verify before launch.
     D.DRY_MULTIPLIER = float(ARGV_FLAGS["--dry"])
 if "--dry-base" in ARGV_FLAGS:      D.DRY_BASE = float(ARGV_FLAGS["--dry-base"])
 if "--dry-allowed" in ARGV_FLAGS:   D.DRY_ALLOWED_LENGTH = int(ARGV_FLAGS["--dry-allowed"])
 if "--dry-range" in ARGV_FLAGS:     D.DRY_PENALTY_RANGE = int(ARGV_FLAGS["--dry-range"])
-if D.DRY_MULTIPLIER is not None:
+if D.DRY_MULTIPLIER is not None and D.BACKEND == "mlx":
     # ⭐ L4 identity gate: prove the SERVER can honour DRY before spending an arm on it.
     # Checks the bundle source, because the API cannot tell us — an unpatched oMLX returns a
     # perfectly normal 200 for a request carrying dry_multiplier.
@@ -288,8 +288,6 @@ if D.DRY_MULTIPLIER is not None:
     _hit = _sp.run(["grep", "-rl", "dry_multiplier",
                     "/Applications/oMLX.app/Contents/Resources/omlx/"],
                    capture_output=True, text=True).stdout.split()
-    if D.BACKEND != "mlx":
-        raise SystemExit("⛔ --dry is mlx/oMLX only; OpenRouter has no DRY equivalent.")
     if len(_hit) < 5:
         raise SystemExit(
             f"⛔ DRY GATE FAILED — only {len(_hit)} patched file(s) found in the oMLX bundle, "
@@ -297,6 +295,55 @@ if D.DRY_MULTIPLIER is not None:
             "engine/batched.py). An oMLX update has probably reverted the patch. Reapply from "
             "~/Projects/tools/omlx-dry-patch/*.patch before running a DRY arm.")
     print(f"# DRY GATE ✅ {len(_hit)} patched files present in the oMLX bundle", flush=True)
+elif D.DRY_MULTIPLIER is not None and D.BACKEND == "llama":
+    # ⭐ L4 identity gate, llama flavour (2026-08-14). STRONGER than the oMLX one: llama-server
+    # echoes the TASK's own sampler params back as `generation_settings`
+    # (tools/server/server-task.cpp:378), so this proves the values LANDED rather than proving
+    # an install exists. Uses the NATIVE /completion endpoint — the OAI chat route returns an
+    # OAI-shaped body with no generation_settings.
+    # ⚠️ 0 is UNBOUNDED here and DISABLED on llama.cpp (see DRY_PENALTY_RANGE). There is no
+    # negative sentinel to map it onto, so refuse rather than silently reinterpret: an arm
+    # logged as max-DRY that actually ran with DRY off is corpus contamination, not a bug.
+    if D.DRY_PENALTY_RANGE == 0:
+        raise SystemExit(
+            "⛔ --dry-range 0 means UNBOUNDED on oMLX but DISABLED on llama.cpp, and llama.cpp "
+            "has no 'whole context' sentinel (arg.cpp:2086 rejects negatives). Pass an explicit "
+            "window instead, e.g. --dry-range 4096.")
+    import json as _json, urllib.request as _rq
+    _root = D.LLAMA_BASE_URL.rstrip("/")
+    if _root.endswith("/v1"):
+        _root = _root[:-3].rstrip("/")
+    _want = {"dry_multiplier": D.DRY_MULTIPLIER, "dry_base": D.DRY_BASE,
+             "dry_allowed_length": D.DRY_ALLOWED_LENGTH,
+             "dry_penalty_last_n": D.DRY_PENALTY_RANGE}
+    try:
+        _req = _rq.Request(
+            f"{_root}/completion",
+            data=_json.dumps({"prompt": "x", "n_predict": 1, **_want}).encode(),
+            headers={"Content-Type": "application/json"})
+        _got = _json.loads(_rq.urlopen(_req, timeout=120).read()).get("generation_settings", {})
+    except Exception as _e:
+        raise SystemExit(f"⛔ DRY GATE FAILED — could not reach {_root}/completion: {_e}")
+    # ⚠️ FLOAT32 ROUND-TRIP (caught by this gate's own first firing, 2026-08-14): llama.cpp stores
+    # dry_multiplier and dry_base as C `float` (common/common.h:242-243), so a JSON float64 comes
+    # back as the nearest float32 — 0.8 echoes as 0.800000011920929. An exact == comparison flags
+    # that as a dropped field. Compare the float fields with a tolerance; the two int32 fields
+    # (dry_allowed_length, dry_penalty_last_n) still compare exactly.
+    def _match(k, sent, echoed):
+        if echoed is None:
+            return False
+        if isinstance(sent, float):
+            return abs(echoed - sent) <= 1e-6 * max(1.0, abs(sent))
+        return echoed == sent
+    _bad = {k: (v, _got.get(k)) for k, v in _want.items() if not _match(k, v, _got.get(k))}
+    if _bad:
+        raise SystemExit(
+            "⛔ DRY GATE FAILED — llama-server did not honour these fields "
+            f"(sent vs echoed): {_bad}. The request returned 200 and the values were dropped, "
+            "which is exactly the silent-ignore failure this gate exists to catch.")
+    print(f"# DRY GATE ✅ llama-server echoed all four DRY fields: {_want}", flush=True)
+elif D.DRY_MULTIPLIER is not None:
+    raise SystemExit("⛔ --dry is mlx/oMLX or llama only; OpenRouter has no DRY equivalent.")
 if "--seed" in ARGV_FLAGS:
     # ⚠️ Quote it in the shell — a spaced seed ("♠ ♥ ♦ …") is ONE argument. Unquoted, the flag
     # parser would take "♠" as the value and push the rest onto the positional stream.
