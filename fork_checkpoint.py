@@ -153,14 +153,22 @@ if "--restamp-timing" in ARGS:
           f"{' ⚠️ CHECK THIS' if leftover else ' ✅'}")
 
 out["state_moves"] = [m for m in (out.get("state_moves") or []) if m.get("turn", 0) < AT]
-out["turn"] = AT
+
+# ⛔⛔ OFF-BY-ONE, and it is silent. The checkpoint's `turn` field is the LAST COMPLETED turn, not
+# the next one — load_state resumes at turn+1 (verified: the 150-turn glimmer arm saved turn=149).
+# Writing AT here made the harness resume at AT+1, SKIPPING turn AT entirely: agent A was cut at
+# turn 14, turn 16 never ran, so B transmitted at 15 and 17 back to back and B's turn-17 message
+# was appended to A's turn-14 record via accumulate-don't-clobber. `--at-turn N` means "N is the
+# next turn to run", so the last completed turn is N-1.
+out["turn"] = AT - 1
 out["config"] = {**out.get("config", {}), **SETS}
 dst = f"state/duologue-or-{NAME}.state.json"
 with open(dst, "w") as f:
     json.dump(out, f, ensure_ascii=False)
 
-print(f"forked {SRC}\n    -> {dst}   at turn {AT}  (next actor: "
-      f"{'A' if AT % 2 == 0 else 'B'})")
+print(f"forked {SRC}\n    -> {dst}")
+print(f"  saved turn={out['turn']} (last completed)  =>  resumes AT turn {AT}, "
+      f"agent {'A' if AT % 2 == 0 else 'B'} acts first")
 for lab, old, keep, sizes, stripped in report:
     lv = LEVELS.get(lab, 0)
     print(f"  {lab}: {old} -> {keep} turns kept, level={lv}"

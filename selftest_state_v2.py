@@ -333,6 +333,31 @@ check("singular turn is not pluralised",
 # ⚠️ The stamp must never reach the field VALUE — an inline stamp gets round-tripped into content.
 check("⚠️ no stamp text leaks into any field value",
       not any("last changed" in v for v in _e4["your_state"].values()))
+# ⚠️⚠️ REGRESSION GUARD. `your_state_ages` shipped as a sibling of `your_state` without being
+# added to build_send_history's strip, so every OLD tool response kept a stale ages block —
+# 144 chars/turn, ~23% of the entire level-8 context, roughly halving turn capacity. Both keys
+# describe the CURRENT state and are meaningless (worse: misleading) on a historical turn.
+print("\n[effect] only the NEWEST tool response keeps state metadata")
+_h2 = []
+for _i in range(4):
+    _h2.append({"role": "assistant", "content": "", "tool_calls": [
+        {"id": f"c{_i}", "type": "function",
+         "function": {"name": "transmit", "arguments": json.dumps({"message": "x", "open": f"h{_i}"})}}]})
+    _h2.append({"role": "tool", "tool_call_id": f"c{_i}", "content": json.dumps(
+        {"status": "transmitted", "sent": "x", "incoming_signal": "y",
+         "your_state": {"open": f"h{_i}"}, "your_state_ages": {"open": "changed this turn"}})})
+_tools = [json.loads(e["content"]) for e in
+          D.build_send_history(_h2, level=0, completion_tokens=[100] * 4) if e.get("role") == "tool"]
+check("your_state survives on the newest response only",
+      sum("your_state" in p for p in _tools) == 1, detail=str([sorted(p) for p in _tools]))
+check("⚠️ your_state_ages is stripped from older responses TOO",
+      sum("your_state_ages" in p for p in _tools) == 1,
+      detail=f"found on {sum('your_state_ages' in p for p in _tools)} of {len(_tools)}")
+check("the surviving metadata sits on the LAST response",
+      "your_state_ages" in _tools[-1] and "your_state" in _tools[-1])
+check("stripping never touches the channel record",
+      all("sent" in p and "incoming_signal" in p for p in _tools))
+
 D.STATE_AGES = False
 D.STATE_MOVES.clear()
 

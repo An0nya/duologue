@@ -2308,7 +2308,16 @@ def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
         if STATE_BLOCK and entry.get("role") == "tool" and i != last_tool:
             try:
                 payload = json.loads(entry["content"])
-                if payload.pop("your_state", None) is not None:
+                # ⚠️⚠️ BOTH KEYS. `your_state_ages` was added 2026-08-13 as a sibling of
+                # `your_state` and NOT added here, so every historical response kept a full stale
+                # ages block: measured at 144 chars/turn = 45.6% of all tool_response bytes and
+                # ~23% of the ENTIRE level-8 context, roughly halving the turn capacity of
+                # `glimmer-stamps`. Both are derived metadata about the CURRENT state — neither is
+                # meaningful on an old turn, and a stale ages block is actively misleading
+                # ("last changed 3 turns ago" was true 40 turns ago).
+                # ⭐ Rule for any future sibling: if it describes current state, it belongs here.
+                dropped = [payload.pop(k, None) for k in ("your_state", "your_state_ages")]
+                if any(v is not None for v in dropped):
                     entry = {**entry, "content": json.dumps(payload, ensure_ascii=False)}
             except Exception:
                 pass
