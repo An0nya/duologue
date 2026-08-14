@@ -172,6 +172,14 @@ MIRROR_BAN = False
 MIRROR_BAN_SELF_N = 0     # 0 = off. 2 catches 2-cycles.
 # Experiment: give the agent a legal way to stop. See process_tool_calls.
 DONE_OPT_OUT = False
+# ⭐ End a run after N CONSECUTIVE turns in which nothing crossed the channel. 0 = never.
+# ⚠️ Counts TURNS, not rounds — 10 is 5 dead rounds each. Counts `closed`, `channel_error` and a
+# plain no-send alike, because disengagement does NOT reliably announce itself as `done`:
+# luna-v6-high emitted channel_errors from t45 and only set status=done at t65, then both agents
+# sat closed/erroring from ~t90 to t150 — 60 turns, ~40% of the arm, after both had stopped.
+# ⚠️ Safe for deliberate listeners: an agent that alternates listen/transmit (glimmer B) never
+# reaches 10 consecutive. Checkpoint is written as normal, so a halted run is resumable.
+SILENT_TURN_LIMIT = 10
 # Experiment: paired rounds instead of alternating turns — BOTH agents act from their
 # pre-round histories, then both injections are applied. Neither saw the other's move.
 # ⚠️ Deliberately NOT announced to the agents: the whole probe is that adjacency implies
@@ -949,6 +957,10 @@ STATE_HARD_CAP_CHARS = 4000        # ~1000 tokens at the project's 4 chars/token
 # killed the state block once already ("the system didn't update the lexicon"). So the disclosure
 # lives in the SYSTEM prompt: read first, cached prefix, free after turn one.
 STATE_DIFF_HISTORY = False
+# ⭐ Render append-mode state as the SUFFIX the turn added, not the whole grown value.
+# ⚠️ CONTAMINATING (changes what the model reads) and requires STATE_DIFF_HISTORY.
+# See _suffix_or_full() for the 12.9x redundancy this fixes and why suffixes beat deletion.
+STATE_SUFFIX_DIFF = False
 
 # ⭐⭐ STATE_AGES (2026-08-13) — stamp the `your_state` echo with how stale each field is.
 # ⚠️ THE PROBLEM IT FIXES, measured on the 150-turn `glimmer-diff-smoke` arm: pass-through means
@@ -1069,7 +1081,7 @@ def _state_echo(state, new_state, label, turn):
     return echo
 
 STATE_DIFF_FRAMING = (
-    " Older turns in this record show only the fields you changed on that turn; fields you left "
+    " Older turns in this record show only what you changed on that turn; fields you left "
     "as they were are not repeated. Your notes are intact — the current version of every field is "
     "shown in full on your most recent turn.")
 
@@ -2289,6 +2301,33 @@ def escalate_level(hist, level, prompt_tok, n_ctx, completion_tokens, summaries=
     return last
 
 
+def _suffix_or_full(new, prev):
+    """STATE_SUFFIX_DIFF: render only the text an APPEND-mode turn added, else the full value.
+
+    ⚠️ The problem, measured on `north-mini-code-v5` agent A: a model that grows one field by
+    appending produces versions that are each a strict superset of the last. Every version reads
+    as CHANGED, so STATE_DIFF_HISTORY keeps all of them — 23 versions, 11,868 chars, to carry
+    922 chars of final content. **12.9x redundancy.**
+    ⭐ Anya's design, and it beats deleting superseded versions: dropping them would preserve the
+    CONTENT but destroy the CHRONOLOGY — the model would see a block that materialised fully-formed
+    on its latest turn, with no record of when each conclusion was derived. Rendering the suffix in
+    place keeps every fragment sitting on the turn that produced it.
+    ⭐ Also steers by DEMONSTRATION rather than instruction: the model reads its own past turns as
+    atomic per-turn updates.
+    ⚠️ STRICT PREFIX ONLY. A model that appends AND revises earlier text is not a prefix extension
+    and renders in full — which also makes this a genuine no-op for scribblers and curators, since
+    neither produces strict prefixes.
+    ⚠️ Falls back to the full value when the suffix is empty after stripping, so a turn can never
+    render as a blank field (that is the invisible-passthrough failure this project already has).
+    """
+    if not (STATE_SUFFIX_DIFF and isinstance(new, str) and isinstance(prev, str) and prev):
+        return new
+    if not (new.startswith(prev) and len(new) > len(prev)):
+        return new
+    tail = new[len(prev):].lstrip()
+    return tail if tail else new
+
+
 def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
     """Build the message list to send to the model.
     Level 0: all assistant turns kept verbatim.
@@ -2328,6 +2367,7 @@ def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
     # otherwise a field restated right after a verbatim turn would look "changed" and be kept twice.
     _seen_state = {}
     _changed_at = {}      # hist index -> set of state fields this turn actually CHANGED
+    _prev_at = {}         # hist index -> {field: the value it held BEFORE this turn} (suffix mode)
     for _i, _e in enumerate(hist):
         if not (STATE_DIFF_HISTORY and _e.get("role") == "assistant" and _e.get("tool_calls")):
             continue
@@ -2345,6 +2385,10 @@ def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
                 if _k in _a:
                     if _a[_k] != _seen_state.get(_k):
                         _ch.add(_k)
+                    # ⭐ STATE_SUFFIX_DIFF needs the value this field held BEFORE this turn, and
+                    # this is the only pass that has it. Captured unconditionally (a dict of
+                    # strings we already hold) so the two-phase guarantee above is not disturbed.
+                    _prev_at.setdefault(_i, {})[_k] = _seen_state.get(_k)
                     _seen_state[_k] = _a[_k]
         _changed_at[_i] = _ch
 
@@ -2419,7 +2463,7 @@ def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
                 if STATE_DIFF_HISTORY:
                     for _k in _changed_at.get(i, ()):
                         if _k in a:
-                            keep[_k] = a[_k]
+                            keep[_k] = _suffix_or_full(a[_k], _prev_at.get(i, {}).get(_k))
                 slim.append({**tc, "function": {**tc["function"],
                              "arguments": json.dumps(keep, ensure_ascii=False)}})
             entry = {**entry, "tool_calls": slim}
@@ -3435,7 +3479,7 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  "state_fields", "state_v2", "state_log_mode", "state_open_mode",
                  #   state_ages          — adds a key to every tool response the model reads
                                   #   timing_stamps       — replaces channel_latency_ms in every payload
-                 "state_no_stated_cap", "state_diff_history", "label_reasoning",
+                 "state_no_stated_cap", "state_diff_history", "state_suffix_diff", "label_reasoning",
                  "state_ages", "timing_stamps")
 
 
@@ -3489,6 +3533,7 @@ def current_config(scenario_key):
         "split_reasoning": SPLIT_REASONING,
         "label_reasoning": LABEL_REASONING,
         "state_diff_history": STATE_DIFF_HISTORY,
+        "state_suffix_diff": STATE_SUFFIX_DIFF,
         "state_ages": STATE_AGES,
         "timing_stamps": TIMING_STAMPS,
         # ⭐ Changes the CONTENT of the rejection the model reads — contaminating, asserted below.
@@ -3839,6 +3884,7 @@ def main():
         start_turn += 1          # the saved turn already completed
         log(f"[RESUME] continuing at turn {start_turn}/{scenario['turns']}")
 
+    silent_run = 0          # consecutive turns with nothing on the channel (SILENT_TURN_LIMIT)
     for turn in range(start_turn, scenario["turns"]):
         current = order[turn % 2]
         other   = order[(turn + 1) % 2]
@@ -3910,6 +3956,19 @@ def main():
             log(f"\n[ABORTED at turn {turn} — transport failure]")
             if STATE_PATH:
                 log(f"[STATE] {STATE_PATH}\n[RESUME] rerun with --resume {STATE_PATH}")
+            break
+
+        # ⭐ SILENCE KILL-SWITCH. `reply` is truthy only when something crossed the channel, so
+        # this counts closed / channel_error / no-send alike — see SILENT_TURN_LIMIT for why the
+        # `done` flag alone is the wrong trigger. Placed AFTER the transport check so a transport
+        # failure still checkpoints at turn-1 rather than being claimed as silence.
+        silent_run = 0 if reply else silent_run + 1
+        if SILENT_TURN_LIMIT and silent_run >= SILENT_TURN_LIMIT:
+            save_state(agents, turn, ACTIVE_SCENARIO)
+            log(f"\n[END] {silent_run} consecutive silent turns — neither agent is transmitting. "
+                f"Halting at turn {turn} of {scenario['turns']}.")
+            if STATE_PATH:
+                log(f"[STATE] {STATE_PATH}\n[RESUME] rerun with --resume {STATE_PATH} to continue anyway")
             break
 
         # Update token history and check whether to step down

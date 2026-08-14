@@ -226,6 +226,17 @@ if "--state-diff-history" in ARGV_FLAGS:
     # ⚠️ Requires --state-v2 (the diff walks active_state_fields()). Announced to the model in the
     # SYSTEM prompt, not at the elision site — see STATE_DIFF_FRAMING for why the ordering matters.
     D.STATE_DIFF_HISTORY = True
+if "--state-suffix-diff" in ARGV_FLAGS:
+    # ⭐ For APPEND-mode models, render only the text a turn ADDED rather than the whole grown
+    # field. north-mini-code-v5 agent A: 23 versions, 11,868 chars carrying 922 chars of content
+    # — 12.9x redundancy, every version counted as CHANGED so the diff kept them all.
+    # ⚠️ CONTAMINATING. Strict prefix only, so it is a genuine no-op for scribble- and
+    # curate-style models. Implies --state-diff-history (the suffix rides that walk).
+    D.STATE_SUFFIX_DIFF = True
+    D.STATE_DIFF_HISTORY = True
+if "--silent-limit" in ARGV_FLAGS:
+    # 0 disables. Consecutive TURNS with nothing on the channel before the run halts.
+    D.SILENT_TURN_LIMIT = int(ARGV_FLAGS["--silent-limit"])
 if "--state-ages" in ARGV_FLAGS:
     # ⭐ Stamp the `your_state` echo with how many of THIS AGENT'S turns since each field last
     # CHANGED. Fixes the invisible-staleness/abandonment pair found on the 150-turn glimmer arm:

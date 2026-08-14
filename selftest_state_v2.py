@@ -550,5 +550,82 @@ check("load_state preserves turn/scenario", _t == 7 and str(_s) == "26")
 check("the tool response is not orphaned", len(_agents["A"]["hist"]) == 2)
 os.unlink(_ppath)
 
+# ── STATE_SUFFIX_DIFF ────────────────────────────────────────────────────────
+# ⚠️ Gates go through build_send_history — the real renderer — not _suffix_or_full alone.
+print("\n[effect] STATE_SUFFIX_DIFF")
+_prev_flags = (D.STATE_DIFF_HISTORY, D.STATE_SUFFIX_DIFF, D.STATE_V2, D.STATE_BLOCK)
+D.STATE_BLOCK = D.STATE_V2 = D.STATE_DIFF_HISTORY = True
+
+def _appender(vals):
+    """An append-mode history: each `confirmed` a strict superset of the last."""
+    h = [{"role": "system", "content": "s"}]
+    for n, v in enumerate(vals):
+        h.append({"role": "assistant", "content": "notes " * 60,
+                  "tool_calls": [{"id": f"c{n}", "type": "function", "function": {
+                      "name": "transmit",
+                      "arguments": json.dumps({"message": "♠", "confirmed": v},
+                                              ensure_ascii=False)}}]})
+        h.append({"role": "tool", "tool_call_id": f"c{n}", "content": "{}"})
+    return h
+
+_vals = ["A.", "A. B.", "A. B. C.", "A. B. C. D.", "A. B. C. D. E."]
+_h = _appender(_vals)
+_ct = [200] * 8
+
+def _rendered_confirmed(hist, level):
+    out = []
+    for m in D.build_send_history(hist, level=level, completion_tokens=_ct):
+        for tc in (m.get("tool_calls") or []):
+            try:
+                a = json.loads(tc["function"]["arguments"] or "{}")
+            except Exception:
+                continue
+            if "confirmed" in a:
+                out.append(a["confirmed"])
+    return out
+
+D.STATE_SUFFIX_DIFF = False
+_off = _rendered_confirmed(_h, 7)
+D.STATE_SUFFIX_DIFF = True
+_on = _rendered_confirmed(_h, 7)
+check("suffix mode renders fewer chars than full mode",
+      sum(len(x) for x in _on) < sum(len(x) for x in _off),
+      detail=f"on={sum(len(x) for x in _on)} off={sum(len(x) for x in _off)}")
+check("every turn still renders something (no blank fields)", all(x.strip() for x in _on),
+      detail=repr(_on))
+check("same number of turns render state either way", len(_on) == len(_off),
+      detail=f"on={len(_on)} off={len(_off)}")
+# ⚠️ _on[-1] is the NEWEST turn, kept verbatim by build_send_history at every level — it must
+# render in full, and the `your_state` echo carries the complete value regardless. Only the
+# TRIMMED turns in between are suffixed.
+check("trimmed turns render only the appended text",
+      all(len(x) <= len("A. B.") for x in _on[1:-1]), detail=repr(_on))
+check("the newest turn is still rendered in full", _on[-1] == _vals[-1], detail=repr(_on[-1]))
+
+# IDENTITY: a non-append (scribble) history must render byte-identically either way.
+_scribble = _appender(["A.", "B.", "C.", "D.", "E."])
+D.STATE_SUFFIX_DIFF = False
+_s_off = _rendered_confirmed(_scribble, 7)
+D.STATE_SUFFIX_DIFF = True
+_s_on = _rendered_confirmed(_scribble, 7)
+check("no-op for a scribbler (non-prefix history)", _s_on == _s_off, detail=repr(_s_on))
+
+# A revise-and-append version is NOT a strict prefix -> must render in full.
+_revised = _appender(["A.", "A. B.", "A! B. C."])
+D.STATE_SUFFIX_DIFF = True
+_r = _rendered_confirmed(_revised, 7)
+check("a revised (non-prefix) version renders in full", "A! B. C." in _r, detail=repr(_r))
+
+# hist must be untouched — trajectory analysis reads the recorded args.
+_before = json.dumps(_h, ensure_ascii=False)
+_rendered_confirmed(_h, 7)
+check("build_send_history does not mutate hist", json.dumps(_h, ensure_ascii=False) == _before)
+
+# flag off => byte-identical to the pre-feature renderer
+D.STATE_SUFFIX_DIFF = False
+check("flag off is identity on an append history", _rendered_confirmed(_h, 7) == _off)
+check("state_suffix_diff is gated on resume", "state_suffix_diff" in D.CONTAMINATING)
+(D.STATE_DIFF_HISTORY, D.STATE_SUFFIX_DIFF, D.STATE_V2, D.STATE_BLOCK) = _prev_flags
+
 print("\n" + ("⛔ FAIL: " + ", ".join(FAILS) if FAILS else "GATE PASS"))
 sys.exit(1 if FAILS else 0)
