@@ -517,5 +517,38 @@ for _sr in (True, False):
     check(f"guard holds with SPLIT_REASONING={_sr}", _v)
 D.SPLIT_REASONING = _prev_split
 
+# ⛔ A checkpoint written BEFORE the guard must be repaired on the way in, or the arm stays
+# unresumable. _assistant_msg only fires when appending — a loaded hist bypasses it entirely.
+print("\n[effect] load_state repairs a pre-guard poisoned checkpoint")
+import tempfile
+_poison = {
+    "agents": {
+        "A": {"hist": [{"role": "assistant", "content": "",
+                        "tool_calls": _tc('{"message": "←", "confirmed": "trunc')},
+                       {"role": "tool", "tool_call_id": "call_x", "content": "{}"}],
+              "lexicon": {}, "level": 0, "completion_tokens": [], "state": {}, "summaries": {}},
+        "B": {"hist": [], "lexicon": {}, "level": 0,
+              "completion_tokens": [], "state": {}, "summaries": {}},
+    },
+    "turn": 7, "scenario": "26", "model": "test", "saved_at": "now",
+    "config": D.current_config("26"), "predictions": [], "rejections": [],
+    "state_moves": [], "channel_clock_ms": 0,
+}
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as _f:
+    json.dump(_poison, _f, ensure_ascii=False)
+    _ppath = _f.name
+_agents, _t, _s, _c = D.load_state(_ppath)
+_loaded = _agents["A"]["hist"][0]["tool_calls"][0]["function"]["arguments"]
+try:
+    _lp = json.loads(_loaded); _lok = True
+except Exception:
+    _lp, _lok = None, False
+check("load_state repairs poisoned tool_call args", _lok, detail=repr(_loaded))
+check("load_state salvages the complete pair", _lok and _lp.get("message") == "←",
+      detail=repr(_lp))
+check("load_state preserves turn/scenario", _t == 7 and str(_s) == "26")
+check("the tool response is not orphaned", len(_agents["A"]["hist"]) == 2)
+os.unlink(_ppath)
+
 print("\n" + ("⛔ FAIL: " + ", ".join(FAILS) if FAILS else "GATE PASS"))
 sys.exit(1 if FAILS else 0)

@@ -3612,6 +3612,20 @@ def load_state(path):
     if d.get("channel_clock_ms"):
         CHANNEL_CLOCK[0] = int(d["channel_clock_ms"])
         log(f"[RESUME] channel clock at {CHANNEL_CLOCK[0] // 1000}s")
+    # ⛔⛔ A CHECKPOINT WRITTEN BEFORE THE GUARD CAN ALREADY BE POISONED. _sanitize_tool_args
+    # runs from _assistant_msg, which only fires when APPENDING a new turn — a hist loaded
+    # from disk never passes through it. Without this, an arm that died on a truncated tool
+    # call stays permanently unresumable exactly as it was before the guard existed
+    # (north-mini-code-v5 died this way at turn 52, hours after lagunaS-v5 died at turn 22).
+    # ⚠️ Repairs in place and LOUDLY — a silently mutated checkpoint is its own hazard.
+    for _ag, _st in (d.get("agents") or {}).items():
+        for _m in _st.get("hist") or []:
+            if _m.get("tool_calls"):
+                _before = [tc.get("function", {}).get("arguments") for tc in _m["tool_calls"]]
+                _sanitize_tool_args(_m["tool_calls"])
+                if _before != [tc.get("function", {}).get("arguments") for tc in _m["tool_calls"]]:
+                    log(f"[RESUME] ⛔ repaired malformed tool_call args in agent {_ag}'s history — "
+                        f"this checkpoint predates the guard and would have 400'd on every resume")
     return d["agents"], d["turn"], d.get("scenario"), d.get("config")
 
 
