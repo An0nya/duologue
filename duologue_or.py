@@ -2244,6 +2244,51 @@ def _summary_replaces(i, asst_indices, keep_full, summaries):
     return i not in keep_full                     # "lazy": only where the trimmer would have cut
 
 
+def _rendered_chars(hist, level, completion_tokens, summaries):
+    """Total characters of the message list `build_send_history` produces at `level`."""
+    n = 0
+    for e in build_send_history(hist, level=level, completion_tokens=completion_tokens,
+                                summaries=summaries):
+        n += len(e.get("content") or "") + len(e.get("reasoning_content") or "")
+        for tc in (e.get("tool_calls") or []):
+            n += len(tc.get("function", {}).get("arguments") or "")
+    return n
+
+
+def escalate_level(hist, level, prompt_tok, n_ctx, completion_tokens, summaries=None):
+    """Step the trim ladder to the first rung that ACTUALLY FITS, not merely the next one.
+
+    ⛔⛔ THE BUG THIS FIXES KILLED TWO RUNS (2026-08-13). LEVEL_CONFIGS rungs keep
+    20/15/10/5/3/2/1/1 turns verbatim, so ANY rung whose keep-count is >= the number of turns in
+    history trims NOTHING. Measured on `glimmer-stamps` agent A at 14 turns: levels 0, 1 and 2 all
+    rendered to exactly 15,735 tokens. The harness logged `level→1` then `level→2` while reducing
+    the prompt by ZERO, and died at 16,532 against a 16,384 window. The old code stepped +1 per
+    turn regardless of effect, so it was structurally unable to catch a fast-growing context: one
+    no-op rung per turn while the prompt kept climbing.
+    ⭐ Anya's framing, and it is the whole fix: escalate until it fits.
+
+    ⚠️ chars→tokens is CALIBRATED FROM THIS TURN, not guessed. `prompt_tok` is the backend's own
+    count for the render we just sent, so `prompt_tok / chars(level)` is the true ratio for this
+    model on this content — far better than a fixed 4:1, which is the rule that produced two
+    wrong context estimates in this project already. The candidate is then estimated with that
+    same ratio, so the comparison is apples to apples even if the ratio itself drifts.
+    ⚠️ Always advances by at least one rung, so a pathological estimate can never stall the ladder
+    or move it backwards. Falls back to the deepest rung when nothing fits — the floor is the
+    floor, and hitting it is a capacity limit rather than a bug (see the 133-turn ceiling)."""
+    last = len(LEVEL_CONFIGS) - 1
+    if level >= last:
+        return last
+    budget = TARGET_FULLNESS * n_ctx if n_ctx else 0
+    cur_chars = _rendered_chars(hist, level, completion_tokens, summaries)
+    if not budget or cur_chars <= 0 or not prompt_tok:
+        return level + 1                      # no calibration possible — old behaviour
+    ratio = prompt_tok / cur_chars
+    for cand in range(level + 1, last + 1):
+        if _rendered_chars(hist, cand, completion_tokens, summaries) * ratio <= budget:
+            return cand
+    return last
+
+
 def build_send_history(hist, level=0, completion_tokens=None, summaries=None):
     """Build the message list to send to the model.
     Level 0: all assistant turns kept verbatim.
@@ -3809,11 +3854,16 @@ def main():
                 agent["completion_tokens"].append(comp_tok)
             fullness = prompt_tok / n_ctx if n_ctx else 0.0
             if fullness >= TARGET_FULLNESS and agent["level"] < len(LEVEL_CONFIGS) - 1:
-                agent["level"] += 1
+                old_level = agent["level"]
+                agent["level"] = escalate_level(
+                    agent["hist"], old_level, prompt_tok, n_ctx,
+                    agent["completion_tokens"], agent.get("summaries"))
                 n_full_new, trim_mult_new = LEVEL_CONFIGS[agent["level"]]
                 trim_chars_new = max(100, int(_p25(agent["completion_tokens"]) * CHARS_PER_TOKEN * trim_mult_new))
+                skipped = agent["level"] - old_level - 1
                 log(f"[CTX {current}] *** level→{agent['level']} "
-                    f"keep {n_full_new} full, trim older to {trim_chars_new}ch ***")
+                    f"keep {n_full_new} full, trim older to {trim_chars_new}ch ***"
+                    + (f"  [skipped {skipped} no-op rung(s)]" if skipped > 0 else ""))
             l1, l2 = _turn_summary(current, agent, usage, n_ctx)
             log(l1)
             log(l2)

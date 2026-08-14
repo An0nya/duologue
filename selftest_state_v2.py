@@ -410,6 +410,40 @@ check("the clock is strictly monotonic overall",
 D.TIMING_STAMPS = False
 D.CHANNEL_CLOCK[0] = 0
 
+# ── trim ladder escalation ───────────────────────────────────────────────────
+# ⛔ Guards the defect that killed two runs: rungs whose keep-count >= history length trim
+# NOTHING, and the old +1 step walked through them one per turn while the prompt kept growing.
+print("\n[effect] escalate_level steps to a rung that actually fits")
+_lh = []
+for _i in range(8):                       # 8 turns: levels 1,2,3 all keep >= 8 => all no-ops
+    _lh.append({"role": "assistant", "content": "z" * 900, "tool_calls": [
+        {"id": f"L{_i}", "type": "function",
+         "function": {"name": "transmit", "arguments": json.dumps({"message": "x"})}}]})
+    _lh.append({"role": "tool", "tool_call_id": f"L{_i}", "content": '{"status":"transmitted"}'})
+_ct = [200] * 8
+_sizes = [D._rendered_chars(_lh, l, _ct, None) for l in range(9)]
+check("setup is the pathological case (early rungs are no-ops)",
+      _sizes[0] == _sizes[1] == _sizes[2], detail=str(_sizes))
+# Over budget at level 0: must NOT land on a rung that renders the same size.
+_new = D.escalate_level(_lh, 0, prompt_tok=_sizes[0] // 4, n_ctx=(_sizes[0] // 4),
+                        completion_tokens=_ct)
+check("⭐ skips the no-op rungs instead of stepping +1",
+      _new > 1 and _sizes[_new] < _sizes[0], detail=f"chose {_new}, sizes {_sizes}")
+check("never moves backwards", D.escalate_level(_lh, 3, 99999, 1000, _ct) > 3)
+check("never overshoots past the floor",
+      D.escalate_level(_lh, 7, 99999, 1, _ct) == len(D.LEVEL_CONFIGS) - 1)
+check("already at the floor stays at the floor",
+      D.escalate_level(_lh, 8, 99999, 1, _ct) == len(D.LEVEL_CONFIGS) - 1)
+check("advances by at least one rung even when nothing fits",
+      D.escalate_level(_lh, 0, 99999, 1, _ct) > 0)
+check("missing calibration falls back to the old +1 behaviour",
+      D.escalate_level(_lh, 2, prompt_tok=0, n_ctx=8000, completion_tokens=_ct) == 3)
+# ⭐ If plenty of room, it should take the SMALLEST step that fits — not slam to the floor.
+_gentle = D.escalate_level(_lh, 0, prompt_tok=_sizes[0] // 4,
+                           n_ctx=int((_sizes[3] / 4) / D.TARGET_FULLNESS) + 50, completion_tokens=_ct)
+check("takes the shallowest rung that fits, not the deepest",
+      _gentle < len(D.LEVEL_CONFIGS) - 1, detail=f"chose {_gentle}")
+
 # ── resume gate coverage ─────────────────────────────────────────────────────
 print("\n[effect] CONTAMINATING coverage")
 for _k in ("state_fields", "state_v2", "state_diff_history", "label_reasoning",
