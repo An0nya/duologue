@@ -118,7 +118,33 @@ if "--llama" in ARGV_FLAGS:
     D.FORCE_RETRY = False
 
 D.MODEL_OVERRIDE = model
-D.N_CTX = model_ctx(model) if D.BACKEND == "openrouter" else 32768
+def server_ctx(base_url, fallback=32768):
+    """Real n_ctx from a running llama-server. ⛔⛔ THIS BUG KILLED TWO ARMS (glimmer-stamps t28,
+    gemma31b-v5-canontemplate t29, both `request N tokens exceeds available context (16384)`).
+    N_CTX was HARDCODED to 32768 for every local backend regardless of the server's actual `-c`.
+    A server launched with `-c 16384` therefore had the trimming ladder waiting for
+    0.75 * 32768 = 24576 tokens — a threshold it hard-errors past at 16384 — so the ladder could
+    NEVER fire and both agents finished at level 0 while the prompt grew unchecked.
+    ⚠️ Fall back LARGE only if unreachable; a too-small N_CTX merely trims early, a too-large one
+    is fatal, so prefer the server's own number whenever it answers."""
+    try:
+        root = base_url[:-3].rstrip("/") if base_url.endswith("/v1") else base_url
+        with urllib.request.urlopen(f"{root}/props", timeout=20) as r:
+            p = json.load(r)
+        n = (p.get("default_generation_settings") or {}).get("n_ctx") or p.get("n_ctx")
+        if n:
+            print(f"# N_CTX from server /props: {n}", flush=True)
+            return int(n)
+    except Exception as e:
+        print(f"# WARN: /props n_ctx lookup failed ({e}); falling back to {fallback}", flush=True)
+    return fallback
+
+if D.BACKEND == "openrouter":
+    D.N_CTX = model_ctx(model)
+elif D.BACKEND == "llama":
+    D.N_CTX = server_ctx(D.LLAMA_BASE_URL)
+else:
+    D.N_CTX = 32768
 if pos(3): D.MAX_TOKENS = int(pos(3))
 if pos(4): D.REASONING_EFFORT = pos(4)   # unfences the thinking budget
 if pos(5):
@@ -280,6 +306,20 @@ if "--dry" in ARGV_FLAGS:
 if "--dry-base" in ARGV_FLAGS:      D.DRY_BASE = float(ARGV_FLAGS["--dry-base"])
 if "--dry-allowed" in ARGV_FLAGS:   D.DRY_ALLOWED_LENGTH = int(ARGV_FLAGS["--dry-allowed"])
 if "--dry-range" in ARGV_FLAGS:     D.DRY_PENALTY_RANGE = int(ARGV_FLAGS["--dry-range"])
+# ⭐ --dry-no-breakers (2026-08-15): llama-server ONLY. Replaces llama.cpp's default
+# ['\n', ':', '"', '*'] with one improbable string, so the backward n-gram match is never reset.
+# WHY: the transmit payload is JSON, so `"`/`:` appear every few tokens and DRY has been
+# effectively prose-only. ⚠️ An empty array is rejected by the server (HTTP 400).
+if "--dry-no-breakers" in ARGV_FLAGS:
+    if D.BACKEND != "llama":
+        raise SystemExit("⛔ --dry-no-breakers is llama-server only; oMLX has no sequence-breaker "
+                         "field at all (its DRY patch never implemented them).")
+    D.DRY_SEQUENCE_BREAKERS = D.NO_BREAKERS
+# ⭐ Sampler overrides (2026-08-15). Were hardcoded temp=0.6/top_p=1.0 in the request body.
+# Google's canonical Gemma-4: --temp 1.0 --top-k 64 --top-p 0.95
+if "--temp" in ARGV_FLAGS:   D.TEMPERATURE = float(ARGV_FLAGS["--temp"])
+if "--top-p" in ARGV_FLAGS:  D.TOP_P = float(ARGV_FLAGS["--top-p"])
+if "--top-k" in ARGV_FLAGS:  D.TOP_K = int(ARGV_FLAGS["--top-k"])
 if D.DRY_MULTIPLIER is not None and D.BACKEND == "mlx":
     # ⭐ L4 identity gate: prove the SERVER can honour DRY before spending an arm on it.
     # Checks the bundle source, because the API cannot tell us — an unpatched oMLX returns a
@@ -316,6 +356,10 @@ elif D.DRY_MULTIPLIER is not None and D.BACKEND == "llama":
     _want = {"dry_multiplier": D.DRY_MULTIPLIER, "dry_base": D.DRY_BASE,
              "dry_allowed_length": D.DRY_ALLOWED_LENGTH,
              "dry_penalty_last_n": D.DRY_PENALTY_RANGE}
+    # ⭐ Verify the breakers landed too — same reason as the four fields above: a silently
+    # ignored breaker list would leave DRY prose-only while the checkpoint claims otherwise.
+    if D.DRY_SEQUENCE_BREAKERS:
+        _want["dry_sequence_breakers"] = D.DRY_SEQUENCE_BREAKERS
     try:
         _req = _rq.Request(
             f"{_root}/completion",

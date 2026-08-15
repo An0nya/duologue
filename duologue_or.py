@@ -553,6 +553,26 @@ DRY_ALLOWED_LENGTH = 2
 #      reinterpreted: run_or_arm.py refuses `--dry-range 0` on the llama backend instead.
 DRY_PENALTY_RANGE = 512     # 0 = unbounded over the generated history (oMLX only — see above)
                         # 18 vs 19 is the frame-swap minimal pair — see SCENARIO_19's header.
+# ⭐ DRY_SEQUENCE_BREAKERS (2026-08-15) — llama-server ONLY, per-request, NO REBUILD NEEDED
+# (tools/server/server-schema.cpp:242; echoed back in generation_settings, server-task.cpp:115).
+# llama.cpp's default is ['\n', ':', '"', '*'] and those RESET the backward n-gram match. Because
+# the transmit payload is JSON, `"` and `:` occur every few tokens — so with defaults DRY has been
+# effectively PROSE-ONLY and barely bites on channel content. Anya, 08-15: "the default breakers
+# are the problem."
+# ⚠️ An EMPTY list is REJECTED (HTTP 400, "must be a non-empty array of strings"), so "no breakers"
+# is expressed as one string that can never occur in output. Verified live —
+# probes/probe_dry_breakers.py.
+# None = send nothing, server keeps its defaults.
+DRY_SEQUENCE_BREAKERS = None
+NO_BREAKERS = ["QQQZZZXXXJJJVVVKKK"]   # the improbable-string no-op
+
+# ⭐ SAMPLERS (2026-08-15) — were hardcoded temp=0.6 / top_p=1.0 inline in the request body, so a
+# model's own canonical settings could not be used without editing source. Now overridable.
+# ⚠️ TOP_K is omitted from the body when None, keeping a bare arm byte-identical to the corpus.
+# Google's canonical Gemma-4 generation_config: temperature 1.0, top_k 64, top_p 0.95.
+TEMPERATURE = 0.6
+TOP_P = 1.0
+TOP_K = None
 
 # ── Context trimming settings ──────────────────────────────────────────────
 TARGET_FULLNESS = 0.75   # step down when prompt_tokens/n_ctx crosses this
@@ -1956,9 +1976,12 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
-        "temperature": 0.6,
-        "top_p": 1.0,
+        "temperature": TEMPERATURE,
+        "top_p": TOP_P,
     }
+    # ⭐ TOP_K omitted unless set, so a bare arm's request stays byte-identical to the corpus.
+    if TOP_K is not None:
+        body["top_k"] = TOP_K
     # ⭐ no_tools: the POST_TURN_SUMMARY probe asks for a private log note, not a transmission.
     # Leaving the transmit schema attached invites the model to "answer" by transmitting, which
     # would put a second, unrecorded message on the channel — a real experimental corruption, not
@@ -2018,6 +2041,10 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
             body["dry_penalty_range"] = DRY_PENALTY_RANGE
         else:
             body["dry_penalty_last_n"] = DRY_PENALTY_RANGE
+            # ⚠️ llama-only. Omitted when None so the server keeps its own defaults and the
+            # request stays byte-identical to the earlier llama DRY arms.
+            if DRY_SEQUENCE_BREAKERS:
+                body["dry_sequence_breakers"] = DRY_SEQUENCE_BREAKERS
     if BACKEND == "openrouter":
         # OpenRouter-only fields. Sending these to mlx_lm.server is harmless (unknown keys
         # are ignored) but keeping them out makes the local request honest about what it is.
@@ -3598,6 +3625,12 @@ def current_config(scenario_key):
         "dry_penalty_range": DRY_PENALTY_RANGE if DRY_MULTIPLIER is not None else None,
         "symmetric_seed": SYMMETRIC_SEED,
         "repetition_penalty": REPETITION_PENALTY,
+        # ⭐ 2026-08-15 — provenance for the sampler/breaker overrides. Without these the
+        # checkpoint cannot tell a canonical-sampler arm from a default one.
+        "dry_sequence_breakers": DRY_SEQUENCE_BREAKERS,
+        "temperature": TEMPERATURE,
+        "top_p": TOP_P,
+        "top_k": TOP_K,
         "max_tokens": MAX_TOKENS,
         "reasoning_max": REASONING_MAX,
         # ⚠️ Added 2026-08-08. `reasoning_effort` was passed on the command line, printed in the log
@@ -3765,7 +3798,10 @@ def main():
     _dry = (f"DRY mult={DRY_MULTIPLIER} base={DRY_BASE} allowed={DRY_ALLOWED_LENGTH} "
             f"range={DRY_PENALTY_RANGE}" if DRY_MULTIPLIER is not None else "NO DRY")
     log(f"# max_tokens: {MAX_TOKENS} (reasoning fenced at {REASONING_MAX}) | {_dry} | no min_p/dynatemp"
-        f" | temp=0.6 top_p=1.0 repetition_penalty="
+        f" | temp={TEMPERATURE} top_p={TOP_P}"
+        f"{f' top_k={TOP_K}' if TOP_K is not None else ''}"
+        f"{f' breakers={DRY_SEQUENCE_BREAKERS}' if DRY_SEQUENCE_BREAKERS else ''}"
+        f" repetition_penalty="
         f"{REPETITION_PENALTY if REPETITION_PENALTY is not None else 'OFF (bare)'}")
     log(f"# log: {LOG}")
     log(f"# icloud: {ICLOUD}")

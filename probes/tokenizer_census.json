@@ -1,0 +1,264 @@
+{
+ "605fa6d4b2da7407": [
+  "09f89218de1f0649774269bd669677d3602cf591"
+ ],
+ "3fb59bdba6c3d3af": [
+  "9e68201be0790bf77fafaadff3ca97ae522fe9aa",
+  "DeepBrainz-R1-4B",
+  "Dhanishtha-2.0-0126-i1-GGUF",
+  "Dualmind-Qwen-1.7B-Thinking-GGUF ",
+  "GroveMoE-Inst-i1-GGUF",
+  "Huihui-MoE-12B-A4B-abliterated-MXFP4_MOE-GGUF",
+  "Huihui-MoE-23B-A4B-abliterated-i1-GGUF",
+  "Marco-Nano-INSTRUCT-8B-A0.6B-V2-i1-GGUF",
+  "MiroThinker-1.7-mini-i1-GGUF",
+  "Nemotron-Cascade-14B-Thinking-Claude-4.5-Opus-High-Reasoning-Distill-GGUF",
+  "Qwen3-48B-A4B-Deadpan-Savant-12x-Closed-Open-Source-Distill-i1-GGUF",
+  "Qwen3-Coder-Next-REAP-40B-A3B-i1-GGUF",
+  "Symiotic-14B-i1-GGUF",
+  "Tongyi-DeepResearch-30B-A3B-i1-GGUF",
+  "TopologicalQwen-GGUF ",
+  "nvidia_Orchestrator-8B-GGUF"
+ ],
+ "4c61ef5de8970d0c": [
+  "BitAgent-8B-GGUF",
+  "Llama3.1-MOE-4X8B-Gated-IQ-Multi-Tier-COGITO-Deep-Reasoning-32B-GGUF",
+  "Llama3.1-MOE-4X8B-Gated-IQ-Multi-Tier-Deep-Reasoning-32B-GGUF",
+  "nvidia_Llama-3_3-Nemotron-Super-49B-v1-GGUF"
+ ],
+ "fc9109e586af1fb5": [
+  "Codeforce-metatune-gpt20b-i1-GGUF",
+  "OpenAI-gpt-oss-20B-GPT5.1-5.2-DISTILL-Heretic-Uncensored-MXFP4-i1-GGUF",
+  "gpt-oss-11.4b-specialized-all-pruned-moe-only-16-experts-Q4_K_M-GGUF",
+  "gpt-oss-20b-heretic-heretic-GGUF",
+  "gpt-oss-nano"
+ ],
+ "de29070d177817ea": [
+  "Darwin-28B-REASON-i1-GGUF",
+  "Darwin-36B-Opus-APEX-GGUF",
+  "FINAL-Bench_Darwin-36B-Opus-GGUF",
+  "GRM-2.6-Opus-i1-GGUF",
+  "ManniX-ITA-Qwen3.5-27B-Omnimerge-v2-GGUF",
+  "Negentropy-claude-opus-4.7-4B-GGUF",
+  "Ornstein-3.6-27B-GGUF",
+  "Qwen3.5-0.8B-GGUF",
+  "Qwen3.5-14B-A3B-Claude-4.6-Opus-Reasoning-Distilled-reap-gguf",
+  "Qwen3.5-21B-Claude-4.6-Opus-Deckard-Heretic-Uncensored-Thinking-i1-GGUF",
+  "Qwen3.5-24B-A3B-REAP-0.32-GGUF",
+  "Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-GGUF",
+  "Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-heretic-v2-i1-GGUF",
+  "Qwen3.5-27B-heretic-RYS-XL-i1-GGUF",
+  "Qwen3.5-35B-A3B-Claude-4.6-Opus-Reasoning-Distilled-i1-GGUF",
+  "Qwen3.5-35B-A3B-HighIQ-Prototype-II-i1-GGUF",
+  "Qwen3.5-4B-Claude-4.6-Opus-Reasoning-Distilled-v2-GGUF",
+  "Qwen3.5-9B-Claude-4.6-HighIQ-INSTRUCT-GGUF",
+  "Qwen3.5-9B-Claude-4.6-OS-Auto-Variable-THINKING-i1-GGUF",
+  "Qwen3.5-9B-Claude-4.6-Opus-Reasoning-Distilled-v2-GGUF",
+  "Qwen3.5-9B-GLM5.1-Distill-v1-GGUF",
+  "Qwen3.5-9B-RYS-UD-Q4_K_XL-GGUF",
+  "Qwen3.5-9B-YOYO-Thinking-i1-GGUF",
+  "Qwen3.6-27B-Claude-Opus-Reasoning-Distilled-GGUF",
+  "Qwen3.6-27B-GGUF",
+  "Qwen3.6-27B-NEO-CODE-Di-IMatrix-MAX-GGUF",
+  "Qwen3.6-27B-Omnimerge-v4-GGUF",
+  "Qwen3.6-28B-REAP-i1-GGUF",
+  "Qwen3.6-35B-A3B-Claude-4.7-Opus-Reasoning-Distilled-APEX-GGUF",
+  "Qwen3.6-35B-A3B-ExpertClone-Logic-UD-Q4_K_XL-GGUF",
+  "Qwen3.6-35B-A3B-Opus-Reasoning-i1-GGUF",
+  "Qwen3.6-35B-A3B-REAM-192-heretic-APEX-GGUF",
+  "Qwen3.6-40B-Claude-4.6-Opus-Deckard-Heretic-Uncensored-Thinking-i1-GGUF",
+  "Qwen_Qwen3.6-35B-A3B-GGUF",
+  "Qwopus-GLM-18B-Merged-GGUF",
+  "Qwopus3.5-9B-Coder-MTP-GGUF",
+  "Qwopus3.5-9B-v3-GGUF",
+  "Qwopus3.6-27B-v1-preview-i1-GGUF",
+  "RYS-Qwen3.5-27B-gguf",
+  "kai-os_Carnice-V2-27b-GGUF",
+  "misc"
+ ],
+ "505d575d68683532": [
+  "DeepSeek-Coder-V2-Lite-Instruct-i1-GGUF"
+ ],
+ "169bdd14dcf968f5": [
+  "Devstral-Small-2-24B-Instruct-2512-GGUF",
+  "Ministral-3-14B-Instruct-2512-GGUF",
+  "Ministral-3-14B-Instruct-2512-i1-GGUF",
+  "Ministral-3-14B-Reasoning-2512-GGUF",
+  "Ministral-3-14B-Reasoning-2512-i1-GGUF"
+ ],
+ "b6ed22526ce7865c": [
+  "ERNIE-21B-A3B-Claude-4.5-High-OPUS-Thinking-i1-GGUF",
+  "ERNIE-21B-A3B-GLM-4.7-Flash-Thinking-i1-GGUF",
+  "ERNIE-21B-A3B-Thinking-Gemini-3-Pro-High-Reasoning-V2-GGUF"
+ ],
+ "ff650520d20c2243": [
+  "EXAONE-4.0-32B-i1-GGUF"
+ ],
+ "5adb9d1920527b52": [
+  "EntityDeletr__MiniCPM5-1B-GGUF",
+  "MiniCPM5-1B-GGUF"
+ ],
+ "5f09be4b994e62f1": [
+  "Falcon-H1-34B-Instruct-GGUF"
+ ],
+ "8dc88fa82737f90f": [
+  "Falcon-H1R-7B-GGUF"
+ ],
+ "2672397f576d3536": [
+  "Falcon3-10B-Instruct-GGUF"
+ ],
+ "dfc71ea33f33ee5f": [
+  "GLM-4.7-Flash-APEX-GGUF",
+  "GLM-4.7-Flash-Claude-Opus-4.5-High-Reasoning-Distill-GGUF",
+  "GLM-4.7-Flash-GGUF",
+  "GLM-4.7-Flash-NEO-CODE-Imatrix-MAX-GGUF",
+  "GLM-4.7-Flash-REAP-23B-A3B-GGUF"
+ ],
+ "a31e1d94572bb284": [
+  "Gemma-4-E4B-Claude-4.6-Opus-Reasoning-Distilled",
+  "Gemopus-4-26B-A4B-it-Preview-APEX-GGUF",
+  "Huihui4-8B-A4B-v2-i1-GGUF",
+  "ManniX-ITA-gemma-4-A4B-98e-v3-it-GGUF",
+  "diffusiongemma-src",
+  "gemma-4-26B-A4B-APEX-GGUF",
+  "gemma-4-26B-A4B-it-Claude-Opus-Distill-APEX-GGUF",
+  "gemma-4-26B-A4B-it-Claude-Opus-Distill-v2-i1-GGUF",
+  "gemma-4-26B-A4B-it-GGUF",
+  "gemma-4-26B-A4B-it-heretic-APEX-GGUF",
+  "gemma-4-31B-i1-GGUF",
+  "gemma-4-31B-it.i1-GGUF",
+  "gemma-4-31B.i1-GGUF",
+  "gemma-4-E4B-it-GGUF",
+  "google_gemma-4-31B-it-GGUF",
+  "llm-offload",
+  "q4km-rot-kv"
+ ],
+ "bafec55dbe212c05": [
+  "Glimmer-GGUF"
+ ],
+ "cb870463e3505747": [
+  "Granite-4.1-30B-Claude-4.6-Opus-Thinking-X-i1-GGUF",
+  "ibm-granite_granite-4.0-h-small-GGUF",
+  "ibm-granite_granite-4.1-30b-GGUF",
+  "ibm-granite_granite-4.1-8b-GGUF"
+ ],
+ "02b86eca111d6161": [
+  "Hermes-4.3-36B-heretic-i1-GGUF"
+ ],
+ "4547a6b5b99b5077": [
+  "Intern-S1-mini-i1-GGUF"
+ ],
+ "11cde2572d9cac66": [
+  "JoyAI-LLM-Flash-imatrix-GGUF"
+ ],
+ "fbdd1310fa700230": [
+  "Kimi-Linear-REAP-35B-A3B-Instruct-i1-GGUF"
+ ],
+ "c719652e7fcb3adf": [
+  "Kimi-VL-A3B-Thinking-2506-i1-GGUF"
+ ],
+ "6fb72955b0ffd530": [
+  "LFM2.5-1.2B-MEGABRAIN-Thinking-Claude-Polaris-Deepseek-GLM-GGUF",
+  "LiquidAI_LFM2-24B-A2B-GGUF"
+ ],
+ "90b9d8678fa34d92": [
+  "MiMo-7B-RL-GGUF"
+ ],
+ "a3eea6fe0fb2dadd": [
+  "MiniCPM-V-4.6-Thinking-gguf"
+ ],
+ "de1247d2cea0cf53": [
+  "MiniCPM-o-4_5-gguf"
+ ],
+ "1820371d44d13610": [
+  "Mistral-Nemo-2407-12B-Thinking-Claude-Gemini-GPT5.2-Uncensored-HERETIC-GGUF"
+ ],
+ "9e884cf82dce4e9d": [
+  "Mistral-Small-3.1-24B-Instruct-2503-MAX-NEO-Imatrix-GGUF",
+  "Mistral-Small-3.2-24B-Instruct-2506-Text-Only-Heretic-v1.2-i1-GGUF"
+ ],
+ "1bc7f9aa30189f38": [
+  "Moonlight-16B-A3B-MXFP4"
+ ],
+ "369944610dea2974": [
+  "NVIDIA-Nemotron-3-Nano-4B-GGUF",
+  "NVIDIA-Nemotron-Labs-3-Elastic-12B-A2B-i1-GGUF",
+  "Nemotron-3-Nano-REAP-21B-A3B-MXFP4-GGUF"
+ ],
+ "99b362c51a1caef1": [
+  "Nanbeige4.1-3B-GGUF",
+  "Nanbeige4.1-3B-heretic-GGUF"
+ ],
+ "df7c90f8af722d97": [
+  "North-Mini-Code-1.0-IQ2_M"
+ ],
+ "aef418b03a1f317d": [
+  "Ouro-2.6B-Thinking-Fixed"
+ ],
+ "7ce2605b7756cecf": [
+  "Phi-3.5-MoE-instruct-GGUF"
+ ],
+ "ffb84062616a85c4": [
+  "Qwen3-Yoyo-V3-42B-A3B-Thinking-TOTAL-RECALL-ST-TNG-III-i1-GGUF"
+ ],
+ "d4ece43d06358e7e": [
+  "Ring-mini-2.0-IQ4_XS"
+ ],
+ "ee0136ba616cc15e": [
+  "Sarvamai.sarvam-30b-GGUF"
+ ],
+ "25d10ebf0adde771": [
+  "Trinity-Mini-GGUF"
+ ],
+ "dd52c121926d4b51": [
+  "Trinity-Nano-Preview-GGUF"
+ ],
+ "1165747595351b70": [
+  "ai21labs_AI21-Jamba2-Mini-GGUF"
+ ],
+ "ebf36ac0f11a0fd1": [
+  "allenai_Olmo-3.1-32B-Think-GGUF"
+ ],
+ "3d59973b19eeb19c": [
+  "command-r-v01-i1-IQ2_S"
+ ],
+ "b92211716751ce63": [
+  "dolphin-2.9.1-yi-1.5-34b-GGUF"
+ ],
+ "eb1b2824e7719491": [
+  "icarus-1-8b-i1-GGUF"
+ ],
+ "23dd31bd8784bd58": [
+  "internlm3-8b-instruct-i1-GGUF"
+ ],
+ "3de901b219841d26": [
+  "microsoft_Fara-7B-GGUF"
+ ],
+ "8fbf5a0c53b72ab2": [
+  "microsoft_Phi-4-reasoning-plus-GGUF"
+ ],
+ "64fec6656d643a14": [
+  "mistralai_Magistral-Small-2509-GGUF"
+ ],
+ "0e54ebdf212148c9": [
+  "models"
+ ],
+ "74848ef2c7a7e70a": [
+  "moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF"
+ ],
+ "6eeffa7df5735ef2": [
+  "nvidia_NVIDIA-Nemotron-Nano-9B-v2-GGUF"
+ ],
+ "773dde8b3202a78e": [
+  "reka-flash-3.1-i1-GGUF"
+ ],
+ "59650c65fd9d2b27": [
+  "swiss-ai_Apertus-8B-Instruct-2509-GGUF"
+ ],
+ "adb9fd873e1ea090": [
+  "tencent_Hunyuan-7B-Instruct-GGUF"
+ ],
+ "4acddf4727b5713e": [
+  "utter-project_EuroLLM-22B-Instruct-2512-GGUF"
+ ]
+}
