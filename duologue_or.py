@@ -2753,6 +2753,20 @@ def process_tool_calls(tool_calls):
                 return "", True, raw_args, {"state": None, "done": True}
 
             reply = args.get("message", "")
+            # ⛔ CRASHED AN ARM (2026-08-15, gemma31b-fork23-mrad-t06 turn ~24). The model was
+            # reasoning in symbol INDICES ("L1 = ♠, testing if the entity is a 'next' operator")
+            # and emitted `{"message": 1}` — a JSON number, not a string. Every consumer below
+            # assumes str, so `"</parameter>" in reply` raised
+            # `TypeError: argument of type 'int' is not a container` and killed the run mid-turn.
+            # ⭐ COERCE, DO NOT SPECIAL-CASE. A stringified non-string then fails validate_message
+            # like any other illegal payload and is recorded as a channel_error — the model's bad
+            # call stays visible in the transcript instead of taking the arm down with it.
+            # ⚠️ `None` (an explicit JSON null) must become "" and NOT "None", or it would be
+            # transmitted as literal text rather than falling through to the empty-message path.
+            if reply is None:
+                reply = ""
+            elif not isinstance(reply, str):
+                reply = str(reply)
             # ⭐ LISTEN: an empty message is a DELIBERATE ACT, not a parse failure. Without this
             # branch the next block returns parse_ok=False and the turn is scored as a botched
             # tool call — which is precisely the ambiguity that must not exist (Anya): the silent
