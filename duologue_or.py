@@ -2260,8 +2260,13 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
     # This is end-to-end for ONE request: prefill + decode, no sleep.
     _u = d.get("usage") or {}
     _ct = _u.get("completion_tokens") or 0
+    # ⭐ prompt_tokens is the ONLY prompt-side number available on a backend with no templating
+    # route (oMLX, OpenRouter) — it is the server's own count of the prompt it actually used, so
+    # it is authoritative even where the prompt string is not obtainable. A jump that does not
+    # match a history change is the signal that something moved underneath the run.
+    _pt = _u.get("prompt_tokens") or 0
     log(f"[TIMING] {_elapsed:.2f}s  {_ct} comp tok  "
-        f"{(_ct/_elapsed if _elapsed > 0 else 0):.1f} tok/s")
+        f"{(_ct/_elapsed if _elapsed > 0 else 0):.1f} tok/s  | prompt {_pt} tok")
 
     msg = d["choices"][0]["message"]
     # OpenRouter returns thinking in `reasoning`, not `reasoning_content`

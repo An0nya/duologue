@@ -114,8 +114,20 @@ D.LOG = "/nonexistent-dir/x.log"
 D.capture_request([], None, {}, {}, 0.0, model="m")
 check("PROMPT_CAPTURE=False writes nothing", not os.path.isdir("/nonexistent-dir"))
 D.PROMPT_CAPTURE = True
-D.capture_request([], None, {}, {}, 0.0, model="m")     # unwritable path
-check("capture fails open on an unwritable path", True)
+# ⚠️ This used to read `check(..., True)` — a hardcoded pass asserting nothing — and its premise
+# was wrong too: capture_request derives its directory from basename(LOG), so pointing LOG at a
+# nonexistent directory did NOT make it unwritable, it just wrote to state/prompts/x/. Force the
+# failure at the syscall instead and assert the exception does not escape.
+_real_makedirs = os.makedirs
+os.makedirs = lambda *a, **k: (_ for _ in ()).throw(PermissionError("boom"))
+_raised = False
+try:
+    D.capture_request([], None, {}, {}, 0.0, model="m")
+except Exception:
+    _raised = True
+finally:
+    os.makedirs = _real_makedirs
+check("capture swallows a filesystem error instead of killing the run", not _raised)
 D.LOG = os.devnull
 
 
