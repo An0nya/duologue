@@ -25,7 +25,7 @@ for interpreting a run:
   * N_CTX is the model's full window, so the trimming ladder effectively never
     engages on a normal run. This is the first UNTRIMMED duologue arm.
 Not sampler- or context-comparable to the 166 local logs. Separate arm."""
-import json, uuid, os, urllib.request, urllib.error, time, datetime, re, statistics, subprocess
+import json, uuid, os, urllib.request, urllib.error, time, datetime, re, statistics, subprocess, hashlib
 
 TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 LOG    = f"/tmp/duologue-or-{TIMESTAMP}.log"
@@ -633,6 +633,126 @@ def _log_discarded_calls(dropped, true_count):
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+# ── Prompt & response capture ──────────────────────────────────────────────
+# WHY THIS EXISTS: the `[DEBUG] Sending to …` dump prints the harness's MESSAGE OBJECTS, which is
+# its intent, not the model's input. The prompt is what the TEMPLATE made of them, and the two can
+# differ by an entire tool call plus a structural boundary — see the 2026-08-15 prefill incident
+# (memory: plan_duologue_toolcontract_framing, the fork-23 quant comparison). Memory already
+# recorded the same class of error twice before: "the log does not record request bodies at all"
+# and the split-reasoning dump that looked like total amnesia. This module is the fix.
+#
+# ⚠️ NOTHING HERE GOES THROUGH log(). The .log is already quadratic (the pre-send dump reprints
+# every prior message every turn) and log() also writes to iCloud. Bulk capture goes to a sidecar.
+
+PROMPT_CAPTURE   = True     # Tier 2: dump prompt + raw response per request. Default ON.
+CHARS_PER_TOKEN_ALARM = 8.0  # Tier 0 tripwire — see _check_token_arithmetic
+_CAPTURE_CTX = {"turn": None, "agent": None, "seq": 0}
+_TEMPLATE_FP = None
+
+# A fixed, boring message list whose ONLY job is to be rendered identically every run.
+_CANARY = [{"role": "system", "content": "canary"},
+           {"role": "user", "content": "canary"}]
+
+
+def _server_root():
+    """Base URL with the /v1 suffix stripped — llama's non-OpenAI routes live at the root."""
+    b = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
+    return b[:-3] if b.endswith("/v1") else b
+
+
+def render_prompt(messages):
+    """The SERVER's own rendering of `messages`, or None if it cannot be obtained.
+
+    ⚠️ Returns None rather than guessing. llama-server exposes /apply-template; oMLX exposes no
+    templating route at all (probed 2026-08-16: /props, /tokenize, /apply-template all 404) and
+    OpenRouter never shows us the prompt. Rendering it ourselves from the model's chat_template
+    would produce OUR render, not the server's — and a divergence between those is precisely the
+    bug class this module exists to catch. DEFERRED, deliberately; see the memory note.
+    """
+    if BACKEND != "llama":
+        return None
+    try:
+        req = urllib.request.Request(
+            _server_root() + "/apply-template",
+            data=json.dumps({"messages": messages}, ensure_ascii=False).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r).get("prompt")
+    except Exception:
+        return None          # fails open — an unattended run must not die for a debug feature
+
+
+def template_fingerprint():
+    """12-char hash of the render of a fixed canary, or None.
+
+    ⚠️ Fingerprints BEHAVIOUR, not the template text. /props does not expose chat_template (checked
+    against llama.cpp's server source and its own tests, 2026-08-16), and behaviour is the thing we
+    actually care about: this also moves if the llama.cpp build changes how it renders. Swapping to
+    gemma4_canonical.jinja mid-experiment on 2026-08-15 was invisible in every log we kept.
+    """
+    p = render_prompt(_CANARY)
+    return hashlib.sha256(p.encode()).hexdigest()[:12] if p else None
+
+
+def _check_token_arithmetic(usage, text, tool_calls):
+    """Tier 0: can the characters we are about to attribute to the model be paid for by its tokens?
+
+    ⭐ THIS IS THE CHECK THAT CAUGHT THE PREFILL BUG, and it is the only one that works on every
+    backend — it needs no tokenizer and no server support. On 2026-08-15 five arms reported 93
+    completion_tokens against ~850 characters of "output"; the message dump, the stream and
+    reasoning_content all agreed on a story that was wrong, and this ratio was the lone dissenter.
+    ⚠️ HEURISTIC, NOT PROOF. Ordinary prose runs ~3.5-4.5 chars/token and degenerate fragmented
+    output runs ~1-2, so a high ratio means text arrived that the model did not decode — prefill
+    echo, a harness-side concatenation, or a provider returning cached content. It cannot tell you
+    WHICH. Warn, name the number, and let the reader look.
+    """
+    ct = (usage or {}).get("completion_tokens") or 0
+    if ct <= 0:
+        return
+    chars = len(text or "") + sum(len(tc.get("function", {}).get("arguments") or "")
+                                  for tc in (tool_calls or []))
+    ratio = chars / ct
+    if ratio > CHARS_PER_TOKEN_ALARM:
+        log(f"[⚠️ TOKEN ARITHMETIC] {chars} chars attributed to {ct} completion tokens "
+            f"= {ratio:.1f} chars/tok (alarm > {CHARS_PER_TOKEN_ALARM}). Text arrived that the "
+            f"model did not decode — suspect prefill echo or harness-side concatenation.")
+
+
+def capture_request(messages, prompt, response, usage, elapsed, model=None):
+    """Tier 2: one JSON per request under state/prompts/<run>/ — never through log()."""
+    if not PROMPT_CAPTURE:
+        return
+    try:
+        _CAPTURE_CTX["seq"] += 1
+        stem = os.path.basename(LOG)
+        stem = stem[:-4] if stem.endswith(".log") else stem
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "prompts", stem)
+        os.makedirs(d, exist_ok=True)
+        t, a = _CAPTURE_CTX["turn"], _CAPTURE_CTX["agent"]
+        fn = f"turn-{t if t is not None else 'x':0>3}-{a or '?'}-{_CAPTURE_CTX['seq']:03d}.json"
+        with open(os.path.join(d, fn), "w") as f:
+            json.dump({
+                "turn": t, "agent": a, "backend": BACKEND, "model": model,
+                "at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "elapsed_s": round(elapsed, 2),
+                "template_fingerprint": _TEMPLATE_FP,
+                # ⚠️ null on every backend except llama — see render_prompt's docstring.
+                "prompt_source": "server-rendered" if prompt is not None else
+                                 f"unavailable (backend={BACKEND})",
+                "prompt": prompt,
+                "messages": messages,
+                # ⚠️ Under --stream this is REASSEMBLED FROM SSE DELTAS by
+                # _stream_and_accumulate, not the bytes the server sent. The non-streaming path
+                # stores the literal decoded JSON. The field says which, because a capture that
+                # quietly conflates the two would repeat the exact mistake this module fixes.
+                "response_capture": "assembled-from-stream" if STREAM_DEBUG else "raw-json",
+                "response": response,
+                "usage": usage,
+            }, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass                 # fails open — capture must never take down a run
 
 
 def log_file(text):
@@ -2113,6 +2233,14 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
     if BACKEND == "openrouter":
         headers["Authorization"] = f"Bearer {API_KEY}"
     req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers)
+    # ⭐ Tier 1: the SERVER's rendering of what we are about to send, logged before the request so
+    # it survives a crash mid-generation. None on any backend without a templating route.
+    _prompt = render_prompt(messages)
+    if _prompt is None:
+        log(f"[PROMPT] unavailable (backend={BACKEND}) — message view only, see [DEBUG] dump above")
+    else:
+        log(f"[PROMPT] server-rendered {len(_prompt)} chars, template {_TEMPLATE_FP} | "
+            f"ends {_prompt[-60:]!r}")
     _t0 = time.perf_counter()
     # .get with the generous default: an unknown backend must never inherit the SHORT
     # ceiling — a false timeout is data corruption, a slow one is only wasted minutes.
@@ -2263,6 +2391,11 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
             log(f"[DEBUG tool_call] ⚠️ dropped {len(_dropped)} extra tool call(s) — "
                 f"one transmission per turn; ids={[tc.get('id') for tc in _dropped]}")
             tool_calls = [_keep]
+
+    # ⭐ Tier 0 + Tier 2. The arithmetic check runs on what we are about to ATTRIBUTE to the model
+    # (reasoning + content + tool-call args), which is the thing that was wrong on 2026-08-15.
+    _check_token_arithmetic(usage, (rc or "") + (content or ""), tool_calls)
+    capture_request(messages, _prompt, d, usage, _elapsed, model=model)
 
     lp_content = (d["choices"][0].get("logprobs") or {}).get("content") or []
     # ⭐ `content` is returned ALONGSIDE the pre-merged `hist_content`, not instead of it
@@ -2921,6 +3054,7 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
     no valid tool call), which IS real behaviour and keeps the channel_error path."""
     to_send = build_send_history(hist, level=level, completion_tokens=completion_tokens,
                                  summaries=summaries)
+    _CAPTURE_CTX["agent"] = label
     log(f"[DEBUG] Sending to {label} ({len(to_send)} messages) level={level}")
     for i, m in enumerate(to_send):
         # ⚠️ Under SPLIT_REASONING the text is in `reasoning_content` and `content` is "" on every
@@ -3885,6 +4019,14 @@ def main():
     _backend_url = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
     log(f"# model: {model} | backend: {BACKEND} {_backend_url} | "
         f"turns: {scenario['turns']} | n_ctx: {n_ctx}")
+    # ⭐ Which TEMPLATE this arm ran under. gemma4_canonical.jinja was swapped in mid-experiment on
+    # 2026-08-15 and nothing in any log recorded it, so two arms of the "same" model are not
+    # comparable and there is no way to tell after the fact. Behavioural hash — see
+    # template_fingerprint(). None on backends with no templating route.
+    global _TEMPLATE_FP
+    _TEMPLATE_FP = template_fingerprint()
+    log(f"# chat template fingerprint: {_TEMPLATE_FP or 'unavailable (no templating route)'}"
+        f" | prompt capture: {'state/prompts/' if PROMPT_CAPTURE else 'OFF'}")
     # ⭐ The sampler goes in the header so an arm is self-documenting. Once the corpus contains
     # both bare and penalized arms, a log that does not state which is unreadable after the fact.
     # ⚠️ This line used to hardcode "NO DRY/min_p/dynatemp". That was true for the whole corpus
@@ -4066,6 +4208,7 @@ def main():
     for turn in range(start_turn, scenario["turns"]):
         current = order[turn % 2]
         other   = order[(turn + 1) % 2]
+        _CAPTURE_CTX["turn"] = turn
 
         log(f"--- Turn {turn} | Agent {current} | {datetime.datetime.now().strftime('%H:%M:%S')} ---")
 
