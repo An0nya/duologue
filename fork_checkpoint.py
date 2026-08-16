@@ -60,13 +60,46 @@ if not FIELDS:
 out = copy.deepcopy(d)
 report = []
 for lab, ag in out["agents"].items():
-    # hist is [system, assistant, tool, assistant, tool, ...]; agent turn k is at 1+2k.
     # Scenario turns interleave, so agent A holds even turns and B odd — agent turn k is
     # scenario turn 2k + (0 if lab == "A" else 1).
+    #
+    # ⛔⛔ DO NOT GO BACK TO PAIR ARITHMETIC. This was `hist[:1 + 2*keep]`, which assumed every
+    # turn is exactly [assistant, tool]. A turn is 1 + N messages: when a model emits two tool
+    # calls in one message the harness answers BOTH, so that turn is 3 messages long and every
+    # pair boundary after it is off by one. gemma-4-31B-it i1-IQ2_XS did exactly that at turn 2
+    # (agent B, a duplicate call whose second copy was corrupt), so the cut landed one message
+    # short and left B's history ending on an ASSISTANT message with an unanswered tool call.
+    # llama.cpp treats a trailing assistant message as PREFILL, not history: it drops it from
+    # templating, renders the rest with add_generation_prompt (emitting a bare
+    # `<|channel>thought\n` opener), then concatenates the message's text on the end. The model
+    # is handed its own previous thought as an unfinished one, its tool_calls are discarded
+    # because a tool call is not text, and completion_tokens counts only the tail it actually
+    # decoded. Five quant-comparison arms ran that way on 2026-08-15 before anyone noticed —
+    # they looked like five builds agreeing character-for-character on 627 chars at temp 1.0.
+    #
+    # Counting assistant messages instead is robust to any turn length: cut immediately BEFORE
+    # the assistant message that would start turn `keep`, which keeps every tool response
+    # belonging to the previous turn and therefore always ends on a tool (or user) message.
+    # The harness now enforces one transmission per turn upstream, so new histories are pair-
+    # shaped again — but old checkpoints are not, and those are what we fork from.
     base = 0 if lab == "A" else 1
-    keep = sum(1 for k in range(len(ag["hist"]) // 2) if 2 * k + base < AT)
-    old_pairs = len(ag["hist"]) // 2
-    ag["hist"] = ag["hist"][:1 + 2 * keep]
+    n_turns = sum(1 for e in ag["hist"] if e.get("role") == "assistant")
+    keep = sum(1 for k in range(n_turns) if 2 * k + base < AT)
+    old_pairs = n_turns
+    seen = 0
+    cut = len(ag["hist"])
+    for i, e in enumerate(ag["hist"]):
+        if e.get("role") == "assistant":
+            if seen == keep:
+                cut = i
+                break
+            seen += 1
+    ag["hist"] = ag["hist"][:cut]
+    if ag["hist"] and ag["hist"][-1].get("role") == "assistant":
+        raise SystemExit(
+            f"⛔ {lab}: cut landed on an assistant message — refusing to write a checkpoint "
+            f"that llama.cpp would treat as prefill. This should be unreachable; the history "
+            f"shape is stranger than 'system, then assistant-led turns'.")
     ag["completion_tokens"] = ag["completion_tokens"][:keep]
     # ⚠️ 0 is a floor, not a safe default — see the overflow note in the module docstring.
     ag["level"] = LEVELS.get(lab, 0)
