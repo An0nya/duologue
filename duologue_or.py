@@ -3759,6 +3759,28 @@ def load_state(path):
                 if _before != [tc.get("function", {}).get("arguments") for tc in _m["tool_calls"]]:
                     log(f"[RESUME] ⛔ repaired malformed tool_call args in agent {_ag}'s history — "
                         f"this checkpoint predates the guard and would have 400'd on every resume")
+    # ⛔⛔ NO RESUME MAY START MID-TURN. A history ending on an ASSISTANT message is not history
+    # to llama.cpp — it is PREFILL. The final message is dropped from templating, the rest is
+    # rendered with add_generation_prompt (which emits a bare `<|channel>thought\n`), and the
+    # message's text is concatenated after it. The agent is handed its own last thought as an
+    # unfinished one and its tool_calls vanish, because a tool call is not text. Nothing about
+    # this is visible: the [DEBUG] message dump still shows the tool call, the returned
+    # reasoning_content still contains the prefix, and only completion_tokens gives it away
+    # (93 decoded tokens against 850 characters of "output" — 2026-08-15, five quant arms).
+    # ⚠️ Legitimate tails are `tool` (the normal case, 663/670 saved histories) and `user`
+    # (incoming_as_user delivery mode, and turn-0 seeds). `assistant` is unreachable via the
+    # save path — only a hand-built checkpoint can produce it.
+    for _ag, _st in (d.get("agents") or {}).items():
+        _h = _st.get("hist") or []
+        if _h and _h[-1].get("role") == "assistant":
+            _msg = (f"[RESUME] ⛔ agent {_ag}'s history ends on an assistant message "
+                    f"({len(_h)} msgs) — this checkpoint was cut mid-turn and llama.cpp would "
+                    f"replay it as prefill instead of resuming. Rebuild the fork so the cut "
+                    f"lands on a tool response. Set RESUME_ALLOW_MIDTURN=1 to do it deliberately.")
+            log(_msg)
+            if os.environ.get("RESUME_ALLOW_MIDTURN") != "1":
+                raise SystemExit(_msg)
+            log("[RESUME] ⚠️ RESUME_ALLOW_MIDTURN=1 — continuing from an open assistant turn")
     return d["agents"], d["turn"], d.get("scenario"), d.get("config")
 
 
