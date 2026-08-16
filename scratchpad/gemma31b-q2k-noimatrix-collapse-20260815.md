@@ -44,7 +44,14 @@ What is the inverse of `♠♥` (1, 2)?
 Lest' try `♠♥`.
 ```
 
-⭐ Note it already shows **stage 1 (`Lest'`) and stage 2 (`the a pair` / `the a a pair`)** before falling over — the same ladder bartowski climbed, reached faster.
+⛔ **RETRACTED 2026-08-16.** The stretch above is NOT Q2_K's output. It is the fork's own
+turn-22 reasoning, fed back in as prefill: the fork was cut mid-turn, so agent B's history ended
+on an unanswered assistant message, and llama.cpp replays a trailing assistant message as prefill
+rather than history. The original annotation here read "it already shows stage 1 (`Lest'`) and
+stage 2 (`the a pair`) before falling over" — those markers were inherited, not generated, and the
+same 627 characters appear verbatim at the head of all five quant arms for the same reason.
+Q2_K's only genuine output in this file is the collapse below. Mechanism + fixes: commits
+`cc01203` / `bb3c52a` / `6ca1b1d`.
 
 ## The collapse (terminal only — lost from the log)
 
