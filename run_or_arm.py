@@ -429,6 +429,22 @@ if "--listen-prime" in ARGV_FLAGS:
     # user message, so the transcript never changes shape. Implies --listen.
     D.LISTEN_PRIME = True
     D.LISTEN_MODE = True
+if "--no-listen-prime" in ARGV_FLAGS:
+    # ⭐ ESCAPE HATCH FROM --v4, which turns LISTEN_PRIME on (see the preset above). There was no
+    # way to switch it back off, so any model that cannot cope with a userless conversation was
+    # simply unrunnable under the v4 baseline.
+    # ⚠️ WHY THIS EXISTS (2026-08-16): listen-prime produces the history shape `Satatat…` — system,
+    # then assistant/tool pairs forever, with NO user message anywhere. Gemma-4-12B on oMLX
+    # responds to that by emitting literal `<think>\n</think>` pairs in a loop until it hits
+    # max_tokens (the "endless newlines"). Measured: four prompt variants with no user turn all
+    # degenerate; inserting one minimal user turn produces a correct native transmit call
+    # immediately. Not the quant, not DFlash, not the kvcache, not the chat template — all four
+    # were cleared. Without listen-prime the history is `Suatat…` and the turn-0 user message
+    # stays in context for the whole run, which satisfies the model on every turn.
+    # ⚠️ NOT FREE: listen-prime exists so first contact is never framed as a user message, and
+    # agents demonstrably reason differently when it is. An arm run with this flag is not
+    # comparable to a listen-primed arm. Leaves LISTEN_MODE alone — only the priming changes.
+    D.LISTEN_PRIME = False
 if "--listen" in ARGV_FLAGS:
     # ⚠️ Makes `message` optional: an empty message is a deliberate LISTEN, returned to the sender
     # with status "listening" so it can never be confused with a failed tool call.
