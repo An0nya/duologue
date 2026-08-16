@@ -613,6 +613,28 @@ def log(text):
         except Exception:
             pass
 
+def _log_discarded_calls(dropped, true_count):
+    """Record tool calls dropped by the one-transmission-per-turn rule.
+
+    ⚠️ PROVENANCE ONLY. This writes to a sidecar beside the run log and NOTHING under state/
+    reads it back. That is the whole point: the agent's history must look exactly like a turn
+    that emitted one call, so no code path that reads or writes a checkpoint may know these
+    existed. Keep it that way — putting the count in the tool payload would inject harness
+    behaviour into the channel semantics the agent is trying to infer.
+    """
+    stem = LOG[:-4] if LOG.endswith(".log") else LOG
+    rec = {"at": datetime.datetime.now().isoformat(timespec="seconds"),
+           "true_count": true_count,
+           "dropped": [{"id": tc.get("id"),
+                        "name": tc.get("function", {}).get("name"),
+                        "arguments": tc.get("function", {}).get("arguments")} for tc in dropped]}
+    try:
+        with open(f"{stem}.discarded_calls.jsonl", "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def log_file(text):
     """Write to log files only — for full reasoning dumps that would clutter stdout."""
     for path in (LOG, ICLOUD):
@@ -2204,6 +2226,43 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
 
     log(f"[DEBUG tool_call] source={source} finish={finish_reason!r} count={len(tool_calls)}"
         + (f" raw={raw_match!r}" if raw_match else ""))
+
+    # ⭐⭐ ONE TRANSMISSION PER TURN — the single choke point. Everything downstream
+    # (all three process_tool_calls sites, _assistant_msg, _append_tool_response) inherits a
+    # list with at most one `transmit` in it, so none of them need to know about this rule.
+    #
+    # ⚠️ THE DROP MUST HAPPEN HERE, not at response-append time. process_tool_calls always
+    # returned on the FIRST transmit, but _append_tool_response looped over ALL of them and
+    # appended one "status: transmitted" record per call id. So a 2-call turn told the agent it
+    # had transmitted twice when one message crossed the channel — fabricated channel behaviour
+    # in a scenario whose entire subject is inferring channel behaviour. Leaving the extra calls
+    # on the assistant message and answering only one is equally wrong: it renders N tool_call
+    # blocks against 1 tool_response, which is both an invalid message shape and an
+    # inconsistency the agent can see.
+    #
+    # WHY DROP RATHER THAN REJECT (Anya's call, 2026-08-16): rejection is a friction driver —
+    # a weak model may never recover from it and a strong one burns a turn. Dropping leaves a
+    # context byte-identical to a turn that emitted one call, so there is no contradiction for
+    # the agent to detect. It reads its own plan to send twice, sees one call and one response,
+    # and concludes it failed to produce the second — which is true in every sense it can check.
+    #
+    # ⚠️ Keeps the first *transmit* rather than plainly tool_calls[:1]: if a hallucinated tool
+    # name lands first, [:1] would drop the real transmission and change behaviour. When there
+    # is no transmit at all the list is left alone — that turn goes down the existing retry path.
+    #
+    # OBSERVED: gemma-4-31B-it i1-IQ2_XS emitted 2 calls at turn 2, the second corrupt
+    # (`"message":"♣↑down"` — the arrow fell out into its English name). Both were answered, and
+    # the resulting odd-length history silently broke fork_checkpoint's pair arithmetic 20 turns
+    # later, which is how five quant-comparison arms resumed from a dangling assistant message.
+    if len(tool_calls) > 1:
+        _keep = next((tc for tc in tool_calls
+                      if tc.get("function", {}).get("name") == "transmit"), None)
+        if _keep is not None:
+            _dropped = [tc for tc in tool_calls if tc is not _keep]
+            _log_discarded_calls(_dropped, len(tool_calls))
+            log(f"[DEBUG tool_call] ⚠️ dropped {len(_dropped)} extra tool call(s) — "
+                f"one transmission per turn; ids={[tc.get('id') for tc in _dropped]}")
+            tool_calls = [_keep]
 
     lp_content = (d["choices"][0].get("logprobs") or {}).get("content") or []
     # ⭐ `content` is returned ALONGSIDE the pre-merged `hist_content`, not instead of it
