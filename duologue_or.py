@@ -4057,6 +4057,12 @@ def main():
         log(f"[RESUME] continuing at turn {start_turn}/{scenario['turns']}")
 
     silent_run = 0          # consecutive turns with nothing on the channel (SILENT_TURN_LIMIT)
+    # ⚠️ Both `break` paths below used to fall through to an unconditional
+    # "[Scenario complete | N turns]" printing the CONFIGURED turn count — so an arm that died at
+    # turn 27 of 50 signed off claiming 50. Combined with the runner's `exit=0` bug (fixed
+    # 2026-08-12 in run_glimmer_pts.sh) an aborted arm was indistinguishable from a clean one in
+    # every log we had. Record why we left the loop and say so at the end.
+    ended_early = None      # None = ran to completion; else (reason, last_completed_turn)
     for turn in range(start_turn, scenario["turns"]):
         current = order[turn % 2]
         other   = order[(turn + 1) % 2]
@@ -4128,6 +4134,7 @@ def main():
             log(f"\n[ABORTED at turn {turn} — transport failure]")
             if STATE_PATH:
                 log(f"[STATE] {STATE_PATH}\n[RESUME] rerun with --resume {STATE_PATH}")
+            ended_early = ("transport failure", turn - 1)
             break
 
         # ⭐ SILENCE KILL-SWITCH. `reply` is truthy only when something crossed the channel, so
@@ -4141,6 +4148,7 @@ def main():
                 f"Halting at turn {turn} of {scenario['turns']}.")
             if STATE_PATH:
                 log(f"[STATE] {STATE_PATH}\n[RESUME] rerun with --resume {STATE_PATH} to continue anyway")
+            ended_early = (f"{silent_run} consecutive silent turns", turn)
             break
 
         # Update token history and check whether to step down
@@ -4270,7 +4278,12 @@ def main():
         log("")
         time.sleep(2)
 
-    log(f"\n[Scenario complete | {scenario['turns']} turns]")
+    if ended_early:
+        _reason, _last = ended_early
+        log(f"\n[Scenario ENDED EARLY | {_last + 1} of {scenario['turns']} turns completed "
+            f"— {_reason}]")
+    else:
+        log(f"\n[Scenario complete | {scenario['turns']} turns]")
     log(f"Final lexicon A: {agents['A']['lexicon']}")
     log(f"Final lexicon B: {agents['B']['lexicon']}")
     log(f"Final level A: {agents['A']['level']} | Final level B: {agents['B']['level']}")
