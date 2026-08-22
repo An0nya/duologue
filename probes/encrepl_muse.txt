@@ -1,0 +1,23 @@
+
+meta/muse-spark-1.2-contributor  n=8  log=encrepl_meta_muse_spark_1_2_contributor.jsonl
+  [1/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0009
+  [2/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0021
+  [3/8] enc=None BLOB=None NOBLOB=None POS=None d9=None $0.0027
+  [4/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0036
+  [5/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0045
+  [6/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0056
+  [7/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0065
+  [8/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0074
+
+=== meta/muse-spark-1.2-contributor   valid trials 7/8
+  POS      7/7
+  BLOB     0/7
+  NOBLOB   0/7
+    [encrypted-only trials] BLOB    0/7
+    [encrypted-only trials] NOBLOB  0/7
+  secret present in plaintext trace: 0/4
+  draws using 9 distinct digits: 0/7   (uniform expectation 0.4%)
+  FLOOR: 0 collisions in 15 pairs   [0/6 nine-distinct]
+  spend this model: $0.0095
+
+TOTAL SPEND $0.0095

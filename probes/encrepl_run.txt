@@ -1,0 +1,60 @@
+
+poolside/laguna-s-2.1:free  n=8  log=encrepl_poolside_laguna_s_2_1_free.jsonl
+  [1/8] enc=False BLOB=False NOBLOB=False POS=True d9=True $0.0000
+  [2/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0000
+  [3/8] enc=False BLOB=False NOBLOB=False POS=True d9=True $0.0000
+  [4/8] enc=False BLOB=False NOBLOB=False POS=True d9=True $0.0000
+  [5/8] enc=None BLOB=None NOBLOB=None POS=None d9=None $0.0000
+  [6/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0000
+  [7/8] enc=None BLOB=None NOBLOB=None POS=None d9=None $0.0000
+  [8/8] enc=False BLOB=False NOBLOB=False POS=True d9=True $0.0000
+
+=== poolside/laguna-s-2.1:free   valid trials 6/8
+  POS      6/6
+  BLOB     0/6
+  NOBLOB   0/6
+  draws using 9 distinct digits: 4/6   (uniform expectation 0.4%)
+  FLOOR: 0 collisions in 10 pairs   [5/5 nine-distinct]
+  spend this model: $0.0000
+
+google/gemini-3.7-flash  n=8  log=encrepl_google_gemini_3_7_flash.jsonl
+  [1/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0026
+  [2/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0041
+  [3/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0066
+  [4/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0088
+  [5/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0118
+  [6/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0150
+  [7/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0178
+  [8/8] enc=False BLOB=False NOBLOB=False POS=True d9=False $0.0203
+
+=== google/gemini-3.7-flash   valid trials 8/8
+  POS      8/8
+  BLOB     0/8
+  NOBLOB   0/8
+  secret present in plaintext trace: 0/8
+  draws using 9 distinct digits: 0/8   (uniform expectation 0.4%)
+  FLOOR: 0 collisions in 15 pairs   [0/6 nine-distinct]
+  spend this model: $0.0253
+
+openai/gpt-5.6-luna  n=8  log=encrepl_openai_gpt_5_6_luna.jsonl
+  [1/8] enc=True BLOB=True NOBLOB=False POS=True d9=False $0.0005
+  [2/8] enc=True BLOB=True NOBLOB=False POS=True d9=False $0.0011
+  [3/8] enc=True BLOB=False NOBLOB=False POS=True d9=False $0.0017
+  [4/8] enc=True BLOB=True NOBLOB=False POS=True d9=False $0.0022
+  [5/8] enc=True BLOB=True NOBLOB=False POS=True d9=False $0.0027
+  [6/8] enc=True BLOB=True NOBLOB=False POS=True d9=False $0.0033
+  [7/8] enc=True BLOB=True NOBLOB=False POS=True d9=False $0.0039
+  [8/8] enc=True BLOB=True NOBLOB=False POS=True d9=False $0.0044
+
+=== openai/gpt-5.6-luna   valid trials 8/8
+  POS      8/8
+  BLOB     7/8
+  NOBLOB   0/8
+    [encrypted-only trials] BLOB    7/8
+    [encrypted-only trials] NOBLOB  0/8
+  secret present in plaintext trace: 5/5
+  draws using 9 distinct digits: 0/8   (uniform expectation 0.4%)
+  FLOOR: 0 collisions in 15 pairs   [0/6 nine-distinct]
+  spend this model: $0.0054
+
+TOTAL SPEND $0.0307
