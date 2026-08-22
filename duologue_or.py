@@ -2567,6 +2567,14 @@ def _rendered_chars(hist, level, completion_tokens, summaries):
         n += len(e.get("content") or "") + len(e.get("reasoning_content") or "")
         for tc in (e.get("tool_calls") or []):
             n += len(tc.get("function", {}).get("arguments") or "")
+        # ⚠️ REPLAY_REASONING blobs are real prompt weight (~1.1k chars each on luna) and the
+        # ladder decides when to escalate from this number. Counting only content would let a
+        # blob-carrying arm believe its prompt was tens of thousands of characters smaller
+        # than it is. ⚠️⚠️ AND THEY ARE UNTRIMMABLE: the trim loop rewrites `content` and
+        # `reasoning_content` only, so level 8 — the emergency floor — drops all text and
+        # leaves every blob in place. Level 8 no longer bottoms out near zero for these arms.
+        for _rd in (e.get("reasoning_details") or []):
+            n += len(str(_rd.get("data") or "")) + len(str(_rd.get("text") or ""))
     return n
 
 
