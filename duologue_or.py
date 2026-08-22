@@ -436,6 +436,22 @@ STREAM_DEBUG = False
 # merge, which at least keeps it as untyped content. Glimmer's template reads it (verified: its
 # `to=self` channel macro consults message.reasoning_content on history, not just live deltas).
 # Nothing else has been checked. Off = byte-identical to the pre-2026-08-11 corpus.
+# ⭐ REPLAY_REASONING (2026-08-22) — send the model's own `reasoning_details` back on its
+# assistant history turns, so it can read its own prior thinking. For encrypted blobs this
+# is the ONLY way that is possible through OpenRouter: the plaintext is never sent, and
+# `reasoning`/`reasoning_content` carry a summary at best.
+# ⭐ MEASURED (probes/probe_encrypted_replay.py, probes/probe_replay_depth.py):
+#     gpt-5.6-luna      BLOB 7/8 vs NOBLOB 0/8; 13/15 across depths 1/3/6, NO decay
+#     gemini-3.7-flash  0/8   — emits blobs, ignores them on replay
+#     muse-spark-1.2    0/7   — same
+#     laguna-s-2.1      returns no reasoning_details at all on a short prompt
+# ⚠️ PER-MODEL, NOT GLOBAL. Three of four models emit `reasoning.encrypted` and exactly one
+# reconstitutes it, so a blanket default would add tokens to every arm for nothing.
+# ⚠️⚠️ WAVE BOUNDARY, not a tweak: it changes the request body, so an arm run with it is not
+# comparable to the corpus on any reasoning metric. Recorded in current_config().
+# ⚠️ Verified to depth 6, NOT to 150. Nothing here says the chain holds across a full arm.
+# ⚠️ openrouter only — local backends use `reasoning_content` and have no such field.
+REPLAY_REASONING = False
 SPLIT_REASONING = False
 
 # ⭐⭐ VERBOSE_REJECT (2026-08-11) — tell the model WHICH characters were illegal, not just that
@@ -1979,6 +1995,7 @@ def _stream_and_accumulate(req, timeout):
     are accumulated silently and only surface once fully reassembled below."""
     reasoning_key = "reasoning" if BACKEND == "openrouter" else "reasoning_content"
     reasoning_parts, content_parts = [], []
+    rd_by_index = {}    # index -> reasoning_details item, reassembled across deltas
     tool_frags = {}     # index -> {"id":, "name":, "args": [...]}
     finish_reason, resp_id, provider, usage = None, None, None, {}
     # Exact seam trace: fragments in real arrival order, channel switches marked in place.
@@ -2020,6 +2037,27 @@ def _stream_and_accumulate(req, timeout):
             if not choices:
                 continue
             delta = choices[0].get("delta") or {}
+
+            # ⭐ REASONING_DETAILS (2026-08-22). OpenRouter's typed reasoning structure,
+            # streamed as a list per delta. Accumulated in ARRIVAL ORDER and merged by
+            # `index` below — for encrypted blobs the `data` field is the model's own
+            # chain of thought, and replaying it verbatim is the only way a model can
+            # read its own prior reasoning through this API. Measured to work on
+            # gpt-5.6-luna (BLOB 7/8 vs NOBLOB 0/8, and 13/15 across depths 1/3/6);
+            # gemini-3.7-flash and muse-spark emit blobs but do NOT honour them.
+            # ⚠️ Text fragments arrive split across deltas, so items sharing an `index`
+            # must be CONCATENATED, not appended as separate items.
+            for _rd in (delta.get("reasoning_details") or []):
+                _i = _rd.get("index", 0)
+                _prev = rd_by_index.get(_i)
+                if _prev is None:
+                    rd_by_index[_i] = dict(_rd)
+                else:
+                    for _k, _v in _rd.items():
+                        if _k in ("text", "data") and isinstance(_v, str):
+                            _prev[_k] = (_prev.get(_k) or "") + _v
+                        elif _v not in (None, ""):
+                            _prev[_k] = _v
 
             frag = delta.get(reasoning_key)
             if frag:
@@ -2097,6 +2135,8 @@ def _stream_and_accumulate(req, timeout):
             "finish_reason": finish_reason,
             "message": {
                 reasoning_key: "".join(reasoning_parts),
+                # ordered by index so the replayed list matches arrival order
+                "reasoning_details": [rd_by_index[k] for k in sorted(rd_by_index)],
                 "content": "".join(content_parts),
                 "tool_calls": tool_calls,
             },
@@ -2285,6 +2325,10 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
     msg = d["choices"][0]["message"]
     # OpenRouter returns thinking in `reasoning`, not `reasoning_content`
     rc      = msg.get("reasoning") or msg.get("reasoning_content") or ""
+    # ⭐ Captured whether or not REPLAY_REASONING is on — recording it costs nothing and
+    # makes the encrypted/plaintext split visible in the state file for arms that ran
+    # before the flag existed. Only the REPLAY gate decides whether it is sent back.
+    reasoning_details = msg.get("reasoning_details") or []
     content = (msg.get("content") or "").strip()
     tool_calls = msg.get("tool_calls") or []
     usage = d.get("usage") or {}
@@ -2420,7 +2464,7 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
     # ⭐ `content` is returned ALONGSIDE the pre-merged `hist_content`, not instead of it
     # (2026-08-11, for SPLIT_REASONING). hist_content stays the display/log string; the raw
     # per-channel values are what the history builder needs to store them separately.
-    return rc, content, hist_content, tool_calls, _lp_graph(lp_content), _lp_colored(lp_content), usage
+    return rc, content, hist_content, tool_calls, _lp_graph(lp_content), _lp_colored(lp_content), usage, reasoning_details
 
 # ── History helpers ────────────────────────────────────────────────────────
 
@@ -3085,15 +3129,15 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
         _rc_s = f" reasoning_content[{len(_rc)}ch]={repr(_rc)[:120]}" if _rc else ""
         log(f"  [{i}] role={m.get('role')}, "
             f"content={repr(str(m.get('content', '')))[:200]}{_rc_s}")
-    rc, content, hist_content, tool_calls, lp, lp_colored, usage = "", "", "", [], "", "", {}
+    rc, content, hist_content, tool_calls, lp, lp_colored, usage, rdetails = "", "", "", [], "", "", {}, []
     deadline = time.time() + TRANSPORT_DEADLINE
     attempt = 0
     while True:
         attempt += 1
         try:
-            rc, content, hist_content, tool_calls, lp, lp_colored, usage = ask_with_tool(
+            rc, content, hist_content, tool_calls, lp, lp_colored, usage, rdetails = ask_with_tool(
                 to_send, model=model, force_tool=force_tool)
-            return rc, content, hist_content, tool_calls, lp, lp_colored, None, usage
+            return rc, content, hist_content, tool_calls, lp, lp_colored, None, usage, rdetails
         except urllib.error.HTTPError as e:
             # ⚠️ do NOT truncate: the useful part (quota metric, reset header) is
             # past the old [:500] cut. That truncation ate Google's TPM metric.
@@ -3120,7 +3164,7 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
                 # keep trying until TRANSPORT_DEADLINE — six hours of burning the same error.
                 log(f"[ABORT {label}] HTTP {e.code} is a configuration error, not transport. "
                     f"Not retrying.")
-                return rc, content, hist_content, tool_calls, lp, lp_colored, "transport", usage
+                return rc, content, hist_content, tool_calls, lp, lp_colored, "transport", usage, rdetails
             elif e.code in (502, 503, 504):
                 wait = min(600, 30 * attempt)
                 log(f"[WAIT] Provider capacity — backing off {wait:.0f}s")
@@ -3133,7 +3177,7 @@ def _call_agent(hist, label, model="local", level=0, completion_tokens=None, for
         if time.time() + wait > deadline:
             log(f"[ABORT {label}] Transport failure past deadline "
                 f"({TRANSPORT_DEADLINE/3600:.1f}h) — giving up WITHOUT touching history.")
-            return rc, content, hist_content, tool_calls, lp, lp_colored, "transport", usage
+            return rc, content, hist_content, tool_calls, lp, lp_colored, "transport", usage, rdetails
         time.sleep(wait)
 
 def _junk_note(note):
@@ -3210,7 +3254,7 @@ def _summarize_turn(hist, label, model, summaries, level=0, completion_tokens=No
         # would be echoed into the note and then read back as the agent's own reasoning.
         ask = SUMMARY_PROMPT if attempt == 1 else SUMMARY_PROMPT + SUMMARY_RETRY_NUDGE
         try:
-            rc, content, _hc, _tc, _lp, _lpc, _usage = ask_with_tool(
+            rc, content, _hc, _tc, _lp, _lpc, _usage, _rd = ask_with_tool(
                 base + [{"role": "user", "content": ask}], model=model,
                 max_tokens=SUMMARY_MAX_TOKENS, no_tools=True,
                 reasoning_cap=SUMMARY_REASONING_MAX)
@@ -3326,7 +3370,21 @@ def _sanitize_tool_args(tool_calls):
     return tool_calls
 
 
-def _assistant_msg(hist_content, rc, content, tool_calls):
+def _attach_details(msg, rdetails):
+    """Put the model's own reasoning_details back on its history turn.
+
+    ⚠️ Gated on REPLAY_REASONING and on the openrouter backend — local backends have
+    no such field, and three of the four models tested emit blobs they then ignore, so
+    sending it unconditionally would add tokens to every arm for nothing.
+    ⚠️ This is the ONLY site that writes the field, mirroring _assistant_msg's own rule
+    that the two history modes cannot drift apart.
+    """
+    if REPLAY_REASONING and BACKEND == "openrouter" and rdetails:
+        msg["reasoning_details"] = rdetails
+    return msg
+
+
+def _assistant_msg(hist_content, rc, content, tool_calls, rdetails):
     """Build the assistant history entry for one turn — the ONLY place that decides whether
     reasoning and content stay separate or get merged.
 
@@ -3346,12 +3404,15 @@ def _assistant_msg(hist_content, rc, content, tool_calls):
         # from <think> tags inside content, rc is a SUBSTRING of content — re-merging would
         # duplicate it, so that case is left alone (hist_content preserves the tags verbatim).
         if LABEL_REASONING and rc and rc not in (content or ""):
-            return {"role": "assistant", "content": _label_reasoning(rc, content),
-                    "tool_calls": tool_calls}
-        return {"role": "assistant", "content": hist_content, "tool_calls": tool_calls}
+            return _attach_details({"role": "assistant",
+                                    "content": _label_reasoning(rc, content),
+                                    "tool_calls": tool_calls}, rdetails)
+        return _attach_details({"role": "assistant", "content": hist_content,
+                                "tool_calls": tool_calls}, rdetails)
     msg = {"role": "assistant", "content": content, "tool_calls": tool_calls}
     if rc:
         msg["reasoning_content"] = rc
+    _attach_details(msg, rdetails)
     return msg
 
 
@@ -3375,7 +3436,7 @@ def _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_toke
     ⚠️ The result was NOT freely composed, and the agent is told so via `composed_under`
     in the tool payload. Without that it reads a harness artifact as its own considered
     output and builds on it — exactly the contamination in §29/§32 of the failure doc."""
-    rc2, content2, hist_content2, tool_calls2, _, _lc, failed2, usage2 = _call_agent(  # failed2: None | "transport"
+    rc2, content2, hist_content2, tool_calls2, _, _lc, failed2, usage2, rd2 = _call_agent(  # failed2: None | "transport"
         hist, label, model=model, level=level, completion_tokens=completion_tokens,
         force_tool=(FORCE_RETRY and not DONE_DECLARED.get(label)))
     log(f"[response {label} retry]{' [FORCED]' if FORCE_RETRY else ''}\n{hist_content2}\n")
@@ -3405,7 +3466,7 @@ def _do_retry(hist, label, lexicon, fixed_symbols, model, level, completion_toke
         log(f"[WARN {label}] Retry still invalid — stripped to {stripped!r}")
         reply2 = stripped
 
-    hist.append(_assistant_msg(hist_content2, rc2, content2, tool_calls2))
+    hist.append(_assistant_msg(hist_content2, rc2, content2, tool_calls2, rd2))
     payload = {"status": "transmitted", "sent": reply2}
     if FORCE_RETRY:
         payload["composed_under"] = (
@@ -3449,7 +3510,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
     # re-writing this same header when it's already been written here.
     if STREAM_DEBUG:
         read_log(f"\n{'='*72}\nTurn {turn} | Agent {label} | {stamp}\nIN:  {incoming}\n{'='*72}\n")
-    rc, content, hist_content, tool_calls, lp, lp_colored, failed, usage = _call_agent(
+    rc, content, hist_content, tool_calls, lp, lp_colored, failed, usage, rdetails = _call_agent(
         hist, label, model=model, level=level, completion_tokens=completion_tokens,
         summaries=summaries)
 
@@ -3470,7 +3531,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
         why = _unusable(tool_calls)
         if why:
             log(f"[RESAMPLE {label}] rung 1 — {why}; discarding and resampling silently")
-            rc2, c2, hc2, tc2, lp2, lpc2, failed2, usage2 = _call_agent(
+            rc2, c2, hc2, tc2, lp2, lpc2, failed2, usage2, rd2 = _call_agent(
                 hist, label, model=model, level=level, completion_tokens=completion_tokens)
             if failed2 != "transport" and not _unusable(tc2):
                 log(f"[RESAMPLE {label}] rung 1 ✅ recovered — the failure never entered history")
@@ -3512,7 +3573,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
         synthetic_id = f"syn_{label}_{uuid.uuid4().hex[:8]}"
         synthetic_tc = [{"id": synthetic_id, "type": "function",
                          "function": {"name": "transmit", "arguments": "{}"}}]
-        hist.append(_assistant_msg(hist_content, rc, content, synthetic_tc))
+        hist.append(_assistant_msg(hist_content, rc, content, synthetic_tc, rdetails))
         hist.append({
             "role": "tool",
             "tool_call_id": synthetic_id,
@@ -3555,7 +3616,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
             # A legal stop. NOT a failure — no retry, no forcing, no error payload.
             warnings.append("declared done")
             log(f"[DONE {label}] declared the exchange concluded — sending silence")
-            hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
+            hist.append(_assistant_msg(hist_content, rc, content, tool_calls, rdetails))
             _append_tool_response(hist, tool_calls, {
                 "status": "closed",
                 "reason": ("You declared the exchange concluded. Nothing was transmitted. "
@@ -3567,7 +3628,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
         elif not parse_ok:
             warnings.append("malformed args")
             log(f"[WARN {label}] Malformed tool call args")
-            hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
+            hist.append(_assistant_msg(hist_content, rc, content, tool_calls, rdetails))
             _append_tool_response(hist, tool_calls, {
                 "status": "channel_error",
                 "reason": "Transmission not sent. Please try again using the transmit tool call.",
@@ -3581,7 +3642,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
             # ⭐ Deliberate silence. MUST NOT share a status with a failed call — the partner
             # cannot tell the difference (correct), but the sender must be able to.
             warnings.append("listening")
-            hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
+            hist.append(_assistant_msg(hist_content, rc, content, tool_calls, rdetails))
             _append_tool_response(hist, tool_calls, {
                 "status": "listening",
                 "sent": "",
@@ -3604,7 +3665,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                 log(f"[REJECT {label}] classes={_cats} bad={_bad!r} attempted={reply[:120]!r}")
                 allowed_str = (" ".join(fixed_symbols) if fixed_symbols
                                else ", ".join(sorted(k for k in lexicon if k)))
-                hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
+                hist.append(_assistant_msg(hist_content, rc, content, tool_calls, rdetails))
                 _reject_payload = {
                     "status": "rejected",
                     "sent": reply,
@@ -3626,7 +3687,7 @@ def run_agent_turn(hist, lexicon, label, fixed_symbols=None, model="local", leve
                     reply = ""
 
             else:
-                hist.append(_assistant_msg(hist_content, rc, content, tool_calls))
+                hist.append(_assistant_msg(hist_content, rc, content, tool_calls, rdetails))
                 payload = {"status": "transmitted", "sent": reply}
                 if STATE_BLOCK and state is not None:
                     payload.update(_state_echo(state, new_state, label, turn))
@@ -3848,6 +3909,10 @@ def current_config(scenario_key):
         # openrouter backend (see ask_with_tool), so an "mlx" arm carries FORCE_RETRY=True and
         # forces nothing — recording the raw flag would assert forcing on arms that never forced.
         "force_retry": bool(FORCE_RETRY and BACKEND == "openrouter"),
+        # ⭐ Changes what the model READS BACK — its own prior reasoning — so it is
+        # contaminating by construction and a WAVE BOUNDARY. Effective value: the flag is
+        # inert on local backends, which have no reasoning_details field at all.
+        "replay_reasoning": bool(REPLAY_REASONING and BACKEND == "openrouter"),
         "system_b": ACTIVE_HAS_SYSTEM_B,
         "thinking_budget": THINKING_BUDGET,
         # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness

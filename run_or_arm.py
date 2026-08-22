@@ -256,6 +256,19 @@ if "--state-log" in ARGV_FLAGS:
     D.STATE_LOG_MODE = True
 if "--no-logprobs" in ARGV_FLAGS:
     D.USE_LOGPROBS = False
+if "--replay-reasoning" in ARGV_FLAGS:
+    # ⭐ Send the model's own `reasoning_details` back on its assistant history turns, so
+    # it can read its own prior thinking. For an encrypted blob this is the ONLY route —
+    # the plaintext is never transmitted and `reasoning` carries a summary at best.
+    # ⭐ MEASURED on gpt-5.6-luna: recall of a secret held only in reasoning went 7/8 with
+    # the blob vs 0/8 without, and 13/15 across depths 1/3/6 with no decay. gemini-3.7-flash
+    # (0/8) and muse-spark-1.2 (0/7) emit blobs and ignore them — check a model with
+    # probes/probe_encrypted_replay.py before assuming it benefits.
+    # ⚠️⚠️ WAVE BOUNDARY: it changes the request body, so an arm run with this is NOT
+    # comparable to the corpus on any reasoning metric. Recorded in config as the effective
+    # value (inert on local backends).
+    # ⚠️ Verified to depth 6, not to 150 turns.
+    D.REPLAY_REASONING = True
 if "--no-force-retry" in ARGV_FLAGS:
     # ⭐ Turn off forced `tool_choice` on the retry path for endpoints that REJECT forcing
     # rather than ignore it. meta/muse-spark-1.2-contributor returns HTTP 400
