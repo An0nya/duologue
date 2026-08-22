@@ -60,7 +60,16 @@ MLX_BASE_URL = "http://127.0.0.1:8080/v1"
 LLAMA_BASE_URL = "http://127.0.0.1:8080/v1"
 
 BASE_URL = "https://openrouter.ai/api/v1"
-MODEL_OVERRIDE = "inclusionai/ling-3.0-flash:free"
+# ⚠️ WAS `"inclusionai/ling-3.0-flash:free"` until 2026-08-22 — that slug had 404'd since
+# 2026-08-10 and stayed here for twelve days, so any launch that did not name a model failed
+# on a dead default. Verified against the live model list 2026-08-22: there is NO `:free`
+# variant of ling-3.0 any more, and `ling-3.0-tiny` (named in the notes as the replacement)
+# does not exist either — that remediation was stale before it was applied.
+# ⛔ Do NOT point this at `inclusionai/ling-3.0-flash`: it is alive but PAID, so a forgotten
+# model argument would silently start billing instead of failing. None is the correct default —
+# `run_or_arm.py:159` always sets it, and the direct-module path at the bottom of this file
+# already falls back to `get_model_name()` when it is None.
+MODEL_OVERRIDE = None
 N_CTX = 262144        # model's full window; trimming ladder ~never fires
 MAX_TOKENS = 8000     # total budget: reasoning + content TOGETHER
 REASONING_MAX = 3000  # fenced thinking budget, leaves ~5k for the tool call
@@ -536,8 +545,13 @@ SUMMARY_PROMPT = (
 THINKING_BUDGET = None
 # ⭐ DRY sampler — PATCHED-oMLX ("mlx") and NATIVE llama-server ("llama"). None = off, and off
 # means the four fields are omitted entirely so a bare arm's request stays byte-identical to the
-# corpus. Defaults below match the patched request.py's own defaults; 0.8 is the multiplier
-# validated against Maple's reproduced loop.
+# corpus. Defaults below match the patched request.py's own defaults.
+# ⚠️⚠️ THIS COMMENT USED TO SAY "0.8 is the multiplier validated against Maple's reproduced
+# loop." IT WAS WRONG, and it was load-bearing: three independent records say the validated
+# dose is **0.3** (allowed_length 2, range 512), and `qwen38-27b-iq2m-dry-v5` was launched at
+# 0.8 by trusting this comment over the notes. Corrected 2026-08-22.
+# ⭐ VALIDATED DOSE: --dry 0.3 --dry-allowed 2 --dry-range 512. The two constants below already
+# match it; only the multiplier claim was wrong, and DRY_MULTIPLIER itself is None (off).
 DRY_MULTIPLIER = None
 DRY_BASE = 1.75
 DRY_ALLOWED_LENGTH = 2
@@ -3826,6 +3840,14 @@ def current_config(scenario_key):
         # arms were streamed — `stream` was absent from all 35 recorded config keys across 158
         # state files, so a streaming bug could never be scoped to the arms it affected.
         "stream": STREAM_DEBUG,
+        # ⚠️ ADDED 2026-08-22, same gap as `stream` above: absent from all 35 recorded config
+        # keys across 351 state files. Harmless while it was constant True on openrouter;
+        # the moment `--no-force-retry` exists it is a knob that changes the dead-turn rate
+        # and an unrecorded arm cannot be scoped.
+        # ⚠️ This is the EFFECTIVE value, not the raw global. Forcing is applied only on the
+        # openrouter backend (see ask_with_tool), so an "mlx" arm carries FORCE_RETRY=True and
+        # forces nothing — recording the raw flag would assert forcing on arms that never forced.
+        "force_retry": bool(FORCE_RETRY and BACKEND == "openrouter"),
         "system_b": ACTIVE_HAS_SYSTEM_B,
         "thinking_budget": THINKING_BUDGET,
         # ⚠️ Provenance ONLY, and weaker provenance than it looks: this records what the harness

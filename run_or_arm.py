@@ -74,6 +74,45 @@ def _split_args(argv):
 
 
 ARGV_POS, ARGV_FLAGS = _split_args(sys.argv)
+
+
+def _reject_unknown_flags(flags):
+    """Die on a flag this file does not handle, instead of ignoring it.
+
+    ⚠️ THE FAILURE THIS PREVENTS IS SILENT. An unrecognised flag used to be dropped
+    without a word, so `--no-force-retries` (one letter) ran a full arm with forcing
+    still on and died mid-arm on the first retry, after the turns were paid for. Every
+    flag here changes what the model reads or how it is called — a typo is a different
+    experiment, not a no-op, and it would be recorded in `config` as the experiment the
+    typo did not run.
+
+    The known set is READ FROM THIS FILE'S OWN SOURCE, not hand-maintained. A hand list
+    is one more thing to forget when adding a flag, and it rots silently in the same way
+    the thing it is guarding against does.
+    ⚠️ Deliberately permissive: it also picks up flag names that appear only in comments
+    or docstrings. That errs toward the old behaviour (accept) rather than toward
+    rejecting a real flag, which is the right direction for a guard nobody asked for.
+    """
+    import re
+    try:
+        src = open(__file__, encoding="utf-8").read()
+    except OSError:
+        return                      # cannot read own source: fail open, never block a run
+    known = set(re.findall(r'"(--[A-Za-z0-9][A-Za-z0-9-]*)"', src))
+    unknown = sorted(f for f in flags if f not in known)
+    if not unknown:
+        return
+    import difflib
+    lines = [f"unknown flag: {f}" +
+             (f"   did you mean {difflib.get_close_matches(f, known, 1, 0.6)[0]}?"
+              if difflib.get_close_matches(f, known, 1, 0.6) else "")
+             for f in unknown]
+    sys.exit("\n".join(["⛔ " + l for l in lines]
+                       + [f"\n{len(known)} known flags: "
+                          + " ".join(sorted(known))]))
+
+
+_reject_unknown_flags(ARGV_FLAGS)
 model, label = ARGV_POS[1], ARGV_POS[2]
 ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -217,6 +256,16 @@ if "--state-log" in ARGV_FLAGS:
     D.STATE_LOG_MODE = True
 if "--no-logprobs" in ARGV_FLAGS:
     D.USE_LOGPROBS = False
+if "--no-force-retry" in ARGV_FLAGS:
+    # ⭐ Turn off forced `tool_choice` on the retry path for endpoints that REJECT forcing
+    # rather than ignore it. meta/muse-spark-1.2-contributor returns HTTP 400
+    # ("only `\"auto\"` is supported for `tool_choice`"), so an arm runs normally until the
+    # first turn that needs a retry and then dies mid-arm, after the turns are paid for.
+    # ⚠️ This is a WAVE BOUNDARY, not a tweak — it changes the dead-turn rate, so an arm run
+    # with it is not comparable to the forcing corpus on any error metric. Same
+    # non-comparability the "mlx" backend already carries for the same reason.
+    # Probe an endpoint with probe_muse.py before assuming it needs this.
+    D.FORCE_RETRY = False
 if "--verbose-reject" in ARGV_FLAGS:
     # ⭐ Put the harness's own rejection diagnosis (which characters, which classes) into the
     # payload the model reads, instead of only into the log.
