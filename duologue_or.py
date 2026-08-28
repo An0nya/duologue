@@ -58,6 +58,11 @@ TURNS = 200
 BACKEND = "openrouter"
 MLX_BASE_URL = "http://127.0.0.1:8080/v1"
 LLAMA_BASE_URL = "http://127.0.0.1:8080/v1"
+# ⭐ TWO-SERVER MODE (2026-08-27). When set, agent B's model is served from ITS OWN port, so the
+# two agents can be different models resident simultaneously. Cheaper than KV save/restore + model
+# swapping whenever both models fit in wired memory (true for the 3B class, false for ~11 GB).
+# ⚠️ Also removes the per-turn prefill rebuild: two servers = two slots = no mutual eviction.
+LLAMA_BASE_URL_B = None
 
 BASE_URL = "https://openrouter.ai/api/v1"
 # ⚠️ WAS `"inclusionai/ling-3.0-flash:free"` until 2026-08-22 — that slug had 404'd since
@@ -454,6 +459,44 @@ STREAM_DEBUG = False
 REPLAY_REASONING = False
 SPLIT_REASONING = False
 
+# ⭐⭐ CHAT_TEMPLATE_KWARGS (2026-08-27) — extra variables handed to the SERVER's Jinja chat
+# template, sent per-request as the `chat_template_kwargs` object. llama-server only.
+#
+# ⭐ WHY THIS EXISTS — the Nanbeige 4.1 defect. SPLIT_REASONING stores prior thinking under
+# `reasoning_content`, and whether the model ever SEES it again is then entirely a property of
+# the template. Nanbeige 4.1 carries the Qwen-style gate:
+#     {%- if loop.index0 > ns.last_query_index or keep_all_think %}
+# `ns.last_query_index` is the newest real user message — in duologue, the incoming transmission.
+# So EVERY prior assistant turn fails that test and its <think> block is dropped outright.
+# Nanbeige 4.2's template inverts the gate (`preserve_thinking is defined and is false`), so 4.2
+# kept everything. Measured on `nb42-vs-nb41`: over 40 turns 4.2's rendered prompt grew +62.9k
+# chars against 4.1's +27.9k — the THINKIER model carrying the SMALLER context, which is the tell.
+# 4.1 was arguing with a partner whose reasoning persisted while its own evaporated every turn.
+# ⭐ Verified live via /apply-template, not just by reading the template:
+#     4.1  no kwargs             0/2 prior reasoning blocks survive
+#     4.1  keep_all_think=True   2/2, as proper <think>…</think>
+#     4.2  with vs without       byte-identical render (the key is inert there)
+# So {"keep_all_think": true} can be sent to BOTH agents unconditionally for this pair.
+#
+# ⚠️ WHY NOT JUST TURN SPLIT OFF — the merge path is not a null change for 4.2. `rc + "\n" +
+# content` under `content` renders on 4.2 as an EMPTY <think></think> followed by the
+# deliberation presented as speech: the model reads back "that turn I thought nothing, and said
+# this musing out loud." That is the exact shape that silenced Glimmer from turn 2. Split-off
+# fixes 4.1 by breaking 4.2. LABEL_REASONING mitigates the mislabelling but not the empty block.
+#
+# ⚠️ MUST ALSO GO TO /apply-template (see render_prompt) or the captured `[PROMPT]` line
+# describes a render the model never got — the precise failure this whole module exists to catch.
+# ⚠️ SILENT WHEN WRONG. An unknown key is not an error: Jinja leaves the name undefined and the
+# template takes its other branch. A typo'd `keep_all_thinks` renders exactly like sending
+# nothing. Confirm with /apply-template before trusting an arm, the way the numbers above were.
+# ⚠️ PER-TEMPLATE, NOT GLOBAL — `keep_all_think` is a Qwen-lineage name and means nothing
+# elsewhere. Verify against the model you are actually running.
+# ⭐ GATED ON RESUME (below). Anya's framing is that this is a BUG FIX rather than an
+# experimental variable, and that is right for how the result should be READ — but a fix applied
+# at turn 80 of an existing arm still splices two regimes into one transcript, which is what the
+# gate is for. Recorded in current_config() either way.
+CHAT_TEMPLATE_KWARGS = None
+
 # ⭐⭐ VERBOSE_REJECT (2026-08-11) — tell the model WHICH characters were illegal, not just that
 # something was.
 #
@@ -686,14 +729,29 @@ _CANARY = [{"role": "system", "content": "canary"},
            {"role": "user", "content": "canary"}]
 
 
-def _server_root():
-    """Base URL with the /v1 suffix stripped — llama's non-OpenAI routes live at the root."""
-    b = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
+def _base_for(model=None):
+    """Base URL for `model`. In TWO-SERVER MODE (LLAMA_BASE_URL_B set) agent B's model resolves to
+    its own port; every other case is byte-identical to the previous behaviour, so single-server
+    arms stay comparable to the existing corpus."""
+    if BACKEND == "llama" and LLAMA_BASE_URL_B and MODEL_B and model == MODEL_B:
+        return LLAMA_BASE_URL_B
+    return {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
+
+
+def _server_root(model=None):
+    """Base URL with the /v1 suffix stripped — llama's non-OpenAI routes live at the root.
+    ⚠️ In two-server mode this MUST be passed `model`, or /apply-template renders agent B's
+    messages against agent A's server and the `[PROMPT] … template <fingerprint>` line silently
+    describes the wrong model."""
+    b = _base_for(model)
     return b[:-3] if b.endswith("/v1") else b
 
 
-def render_prompt(messages):
+def render_prompt(messages, model=None):
     """The SERVER's own rendering of `messages`, or None if it cannot be obtained.
+
+    ⚠️ `model` selects WHICH server renders, and matters only in two-server mode — pass it or the
+    captured prompt/template fingerprint belongs to the other agent's model.
 
     ⚠️ Returns None rather than guessing. llama-server exposes /apply-template; oMLX exposes no
     templating route at all (probed 2026-08-16: /props, /tokenize, /apply-template all 404) and
@@ -704,9 +762,15 @@ def render_prompt(messages):
     if BACKEND != "llama":
         return None
     try:
+        _body = {"messages": messages}
+        # ⚠️ The kwargs MUST be mirrored here. Without this the captured prompt is a render of a
+        # DIFFERENT template branch than the one the model was actually given — a log that lies
+        # in exactly the direction that is hardest to notice.
+        if CHAT_TEMPLATE_KWARGS:
+            _body["chat_template_kwargs"] = CHAT_TEMPLATE_KWARGS
         req = urllib.request.Request(
-            _server_root() + "/apply-template",
-            data=json.dumps({"messages": messages}, ensure_ascii=False).encode(),
+            _server_root(model) + "/apply-template",
+            data=json.dumps(_body, ensure_ascii=False).encode(),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r).get("prompt")
@@ -2241,6 +2305,12 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
             # request stays byte-identical to the earlier llama DRY arms.
             if DRY_SEQUENCE_BREAKERS:
                 body["dry_sequence_breakers"] = DRY_SEQUENCE_BREAKERS
+    # ⭐ Extra Jinja variables for the server's chat template — see CHAT_TEMPLATE_KWARGS at the
+    # top of the file. llama-only and omitted when unset, so every existing arm's request body is
+    # byte-identical to before. Applies to BOTH agents in two-server mode: it is one dict, and the
+    # keys are chosen to be inert on templates that do not read them (verified, not assumed).
+    if CHAT_TEMPLATE_KWARGS and BACKEND == "llama":
+        body["chat_template_kwargs"] = CHAT_TEMPLATE_KWARGS
     if BACKEND == "openrouter":
         # OpenRouter-only fields. Sending these to mlx_lm.server is harmless (unknown keys
         # are ignored) but keeping them out makes the local request honest about what it is.
@@ -2282,14 +2352,14 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
         body["stream_options"] = {"include_usage": True}   # llama-server includes usage in the
                                                               # final chunk regardless; harmless here
     payload = json.dumps(body).encode()
-    base = {"mlx": MLX_BASE_URL, "llama": LLAMA_BASE_URL}.get(BACKEND, BASE_URL)
+    base = _base_for(model)
     headers = {"Content-Type": "application/json"}
     if BACKEND == "openrouter":
         headers["Authorization"] = f"Bearer {API_KEY}"
     req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers)
     # ⭐ Tier 1: the SERVER's rendering of what we are about to send, logged before the request so
     # it survives a crash mid-generation. None on any backend without a templating route.
-    _prompt = render_prompt(messages)
+    _prompt = render_prompt(messages, model)
     if _prompt is None:
         log(f"[PROMPT] unavailable (backend={BACKEND}) — message view only, see [DEBUG] dump above")
     else:
@@ -2389,6 +2459,56 @@ def ask_with_tool(messages, model=None, max_tokens=None, force_tool=False, no_to
                 "id": "extracted_from_tool_call_content"
             }]
             source, raw_match = "qwen_content", m.group(0)[:120]
+
+    # ⭐⭐ JSON-in-<tool_call> salvage (2026-08-27) — the Nanbeige 4.1 one-space bug.
+    #
+    # ⭐ PROVEN, not inferred. llama.cpp has no specialized template for Nanbeige 4.1 (its
+    # template has <tool_call> but no <function=/<parameter=), so it falls through to the generic
+    # autoparser, which LEARNS the opener by rendering the template with a synthetic call. The
+    # template emits '<tool_call>\n{"name": "', so the learned literal is `<tool_call>\n` — tag,
+    # newline, nothing else. The model intermittently emits `<tool_call> \n`, one space wider,
+    # and the match fails. Controlled A/B against the live server, same messages, same JSON,
+    # assistant-prefill so only that one character differed:
+    #     <tool_call>\n   → tool_calls=1  finish='tool_calls'  content=0ch
+    #     <tool_call> \n  → tool_calls=0  finish='stop'        content=1012ch
+    # llama.cpp knows this bug class — chat-diff-analyzer.cpp carries hand-written per-template
+    # exemptions for Apriel 1.6, Laguna and Bailing V3, all for inferred delimiters that do not
+    # match real output. There is no Nanbeige entry. FILE THIS UPSTREAM.
+    #
+    # ⚠️ WHY THIS MATTERS BEYOND ONE MODEL: without salvage the turn is discarded by
+    # SILENT_RESAMPLE, so the corpus loses exactly the turns where a model produced a GOOD call
+    # in slightly-off syntax — a censor correlated with the thing being measured.
+    #
+    # ⚠️ NEVER FABRICATE. Salvage only when the JSON actually parses and carries a name; a
+    # malformed call falls through to the existing retry path untouched, and shows up as
+    # source=none the way it does today.
+    # ⚠️ Reads `clean_content`, which has <think> blocks stripped, so a tool call the model only
+    # DRAFTED inside its reasoning is not promoted into a real transmission.
+    # ⚠️ Unconditional and unflagged, like the gemma/qwen/ministral workarounds above. This is a
+    # bug fix, not an arm variant — the pre-fix corpus is not a baseline worth preserving, it is
+    # a corpus with dropped turns. `source` records it as `json_toolcall_content` in the log and
+    # in every captured request, which is all the provenance it needs.
+    if not tool_calls and clean_content and "<tool_call>" in clean_content:
+        _salvaged = []
+        for _m in re.finditer(r'<tool_call>\s*(.*?)\s*</tool_call>', clean_content, re.DOTALL):
+            try:
+                _obj = json.loads(_m.group(1))
+            except Exception:
+                continue          # malformed — leave it for the retry path, do not guess
+            if not isinstance(_obj, dict) or not _obj.get("name"):
+                continue
+            _args = _obj.get("arguments", {})
+            _salvaged.append({
+                "type": "function",
+                "function": {"name": _obj["name"],
+                             # OpenAI shape wants a STRING here; templates emit it as an object.
+                             "arguments": _args if isinstance(_args, str)
+                                          else json.dumps(_args, ensure_ascii=False)},
+                "id": "extracted_from_json_tool_call",
+            })
+        if _salvaged:
+            tool_calls = _salvaged
+            source, raw_match = "json_toolcall_content", clean_content[:120]
 
     # Qwen3 think-block workaround: tool call emitted inside <think> instead of content
     if not tool_calls and rc and "<tool_call>" in rc:
@@ -3809,10 +3929,28 @@ CONTAMINATING = ("scenario", "per_agent_vocab", "vocab_a", "vocab_b", "state_blo
                  "drop_symbol_rule",
                  # changes DELIVERY SEMANTICS
                  "incoming_as_user",
+                 # ⭐⭐ Added 2026-08-27. WHO THE PARTNER IS is the most contaminating variable
+                 # there is, and it was ungated: resuming a two-model arm without --model-b passed
+                 # the gate ("32 settings match") and silently continued it as SELF-PLAY on agent
+                 # A's model. `llama_base_url_b` is the local two-server equivalent — with
+                 # --model-b but no --llama-b, _base_for() never matches and BOTH agents hit
+                 # server A while the config still claims a faceoff.
+                 # ⚠️ Safe for old checkpoints: they carry "model_b": null, and the absent-key rule
+                 # (absent + falsy-now = fine) covers llama_base_url_b.
+                 "model_b", "llama_base_url_b",
                  # ⭐ Rewrites the SHAPE of every assistant message the model reads back. Resuming
                  # a split arm without the flag would re-merge the history mid-run and silently
                  # change the experiment — the exact class this tuple exists to catch.
                  "split_reasoning",
+                 # ⭐ Added 2026-08-27. Same remit as split_reasoning and strictly more dangerous:
+                 # split_reasoning at least announces itself in the request body, whereas this
+                 # picks a template branch server-side. On Nanbeige 4.1 the difference between
+                 # sending {"keep_all_think": true} and sending nothing is the difference between
+                 # the model reading ALL of its prior reasoning and NONE of it — with no other
+                 # visible signal. Resuming without it would silently lobotomise the arm mid-run.
+                 # ⚠️ Safe for old checkpoints: the key is absent there, and absent + falsy-now
+                 # passes under the absent-key rule.
+                 "chat_template_kwargs",
                  # ⭐ Rewrites the REJECTION FEEDBACK. Resuming a verbose arm without the flag
                  # would silently make the environment less informative mid-run — and the
                  # rejection channel is a discovery mechanism, so that changes the experiment.
@@ -3886,6 +4024,11 @@ def current_config(scenario_key):
         "drop_symbol_rule": DROP_SYMBOL_RULE,
         "incoming_as_user": INCOMING_AS_USER,
         "model_b": MODEL_B,
+        # ⚠️ PROVENANCE: server-side geometry (-c, -ctk, --reasoning-budget) is NOT recoverable
+        # from state files. In two-server mode at least record WHICH endpoints were used, so a
+        # faceoff arm is distinguishable from a self-play one after the fact.
+        "llama_base_url": LLAMA_BASE_URL if BACKEND == "llama" else None,
+        "llama_base_url_b": LLAMA_BASE_URL_B if BACKEND == "llama" else None,
         "silent_resample": SILENT_RESAMPLE,
         "predict_mode": PREDICT_MODE,
         "predict_feedback": PREDICT_FEEDBACK,
@@ -3895,6 +4038,9 @@ def current_config(scenario_key):
         # ⭐ Changes what the model READS BACK as its own history — contaminating, asserted below.
         "split_reasoning": SPLIT_REASONING,
         "label_reasoning": LABEL_REASONING,
+        # ⭐ Decides WHICH BRANCH of the server's chat template runs, so it can silently determine
+        # whether the model reads its own prior reasoning at all. Contaminating, asserted below.
+        "chat_template_kwargs": CHAT_TEMPLATE_KWARGS,
         "state_diff_history": STATE_DIFF_HISTORY,
         "state_suffix_diff": STATE_SUFFIX_DIFF,
         "state_ages": STATE_AGES,

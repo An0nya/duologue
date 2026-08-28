@@ -156,6 +156,24 @@ if "--llama" in ARGV_FLAGS:
     # of 2026-08-10 — see STREAM_DEBUG's comment.
     D.FORCE_RETRY = False
 
+# ⭐ TWO-SERVER MODE (2026-08-27): agent B talks to its OWN llama-server on another port, so the
+# two agents can be different models resident at once. Cheaper than model swapping whenever both
+# fit in wired memory, and it also kills the per-turn prefill rebuild (two slots, no eviction).
+if "--llama-b" in ARGV_FLAGS:
+    if D.BACKEND != "llama":
+        raise SystemExit("⛔ --llama-b is llama-server only — pass --llama too.")
+    if ARGV_FLAGS["--llama-b"] is True:
+        # ⚠️ SPACE-separated, not '='. _split_args() has no '=' handling, so `--llama-b=URL`
+        # is parsed as one unknown flag name and dies in the unknown-flag guard.
+        raise SystemExit("⛔ --llama-b needs a URL, e.g. --llama-b http://127.0.0.1:8081/v1")
+    # ⛔⛔ WITHOUT --model-b THIS IS A SILENT SELF-PLAY ARM. _base_for() routes on `model ==
+    # MODEL_B`; with MODEL_B unset it never matches, so BOTH agents hit server A, the B server
+    # idles, and the state file records a two-model arm that never happened. Hard-fail instead.
+    if "--model-b" not in ARGV_FLAGS:
+        raise SystemExit("⛔ --llama-b requires --model-b (otherwise both agents silently run "
+                         "on server A and the arm is self-play mislabelled as a faceoff).")
+    D.LLAMA_BASE_URL_B = str(ARGV_FLAGS["--llama-b"])
+
 D.MODEL_OVERRIDE = model
 def server_ctx(base_url, fallback=32768):
     """Real n_ctx from a running llama-server. ⛔⛔ THIS BUG KILLED TWO ARMS (glimmer-stamps t28,
@@ -347,7 +365,9 @@ if "--label-reasoning" in ARGV_FLAGS:
 if "--split-reasoning" in ARGV_FLAGS:
     # ⭐ Store reasoning and content as separate history fields instead of one merged string.
     # ⚠️ OPT-IN PER MODEL — only enable on a model whose chat template actually reads
-    # `reasoning_content` on history messages (verified: Muse Glimmer. Nothing else checked).
+    # `reasoning_content` on history messages (verified: Muse Glimmer, Nanbeige 4.2, and
+    # Nanbeige 4.1 ONLY with --chat-template-kwargs '{"keep_all_think": true}' — bare 4.1 drops
+    # every prior reasoning block. Nothing else checked).
     # A template that ignores it drops the reasoning entirely. See duologue_or.py's
     # SPLIT_REASONING comment.
     D.SPLIT_REASONING = True
@@ -355,6 +375,33 @@ if "--split-reasoning" in ARGV_FLAGS:
         raise SystemExit("⛔ --split-reasoning and --label-reasoning are mutually exclusive: "
                          "split puts reasoning in its own field, label marks it inside content. "
                          "Doing both would mark text that is no longer merged.")
+if "--chat-template-kwargs" in ARGV_FLAGS:
+    # ⭐ Extra Jinja variables for the SERVER's chat template, as a JSON object string:
+    #     --chat-template-kwargs '{"keep_all_think": true}'
+    # Written for the Nanbeige 4.1 defect — its Qwen-lineage template drops every prior <think>
+    # block unless `keep_all_think` is set, so a --split-reasoning arm on 4.1 was running with
+    # no memory of its own deliberation. Full writeup at CHAT_TEMPLATE_KWARGS in duologue_or.py.
+    # ⚠️ SPACE-separated, not '='. _split_args() has no '=' handling.
+    if D.BACKEND != "llama":
+        raise SystemExit("⛔ --chat-template-kwargs is llama-server only — pass --llama too. "
+                         "(oMLX exposes no templating route; OpenRouter never shows the prompt.)")
+    if ARGV_FLAGS["--chat-template-kwargs"] is True:
+        raise SystemExit("⛔ --chat-template-kwargs needs a JSON object, e.g. "
+                         "--chat-template-kwargs '{\"keep_all_think\": true}'")
+    try:
+        _ctk = json.loads(str(ARGV_FLAGS["--chat-template-kwargs"]))
+    except Exception as e:
+        raise SystemExit(f"⛔ --chat-template-kwargs is not valid JSON: {e}")
+    if not isinstance(_ctk, dict):
+        raise SystemExit("⛔ --chat-template-kwargs must be a JSON OBJECT, got "
+                         f"{type(_ctk).__name__}.")
+    # ⛔⛔ THE FAILURE MODE THIS GUARD CANNOT COVER: an unknown key is NOT an error. Jinja leaves
+    # the name undefined and quietly takes the other branch, so `keep_all_thinks` renders exactly
+    # like passing nothing at all. There is no server-side complaint to wait for. Verify against
+    # the actual model before trusting an arm:
+    #   curl -s localhost:PORT/apply-template -H 'Content-Type: application/json' -d '{...}'
+    # with and without the kwargs, and diff. See the measured table in duologue_or.py.
+    D.CHAT_TEMPLATE_KWARGS = _ctk
 if "--stream" in ARGV_FLAGS:
     # ⚠️ Wired for openrouter and llama — see STREAM_DEBUG's comment in duologue_or.py.
     D.STREAM_DEBUG = True
